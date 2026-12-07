@@ -1,0 +1,1213 @@
+
+# Z-score groups:
+#   Extreme negative:  < -1.96
+#   within normative range:       -1.96 to 1.96
+#   extreme positive: > 1.96
+# ============================================================
+
+rm(list = ls())
+
+# ============================================================
+# 0. Load required packages
+# ============================================================
+
+required_packages <- c(
+  "ggplot2",
+  "dplyr",
+  "tidyr",
+  "openxlsx",
+  "writexl",
+  "patchwork",
+  "grid"
+)
+
+for (pkg in required_packages) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg)
+  }
+}
+
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(openxlsx)
+library(writexl)
+library(patchwork)
+library(grid)
+
+# ============================================================
+# 1. Optional Windows font
+# ============================================================
+
+if (.Platform$OS.type == "windows") {
+  grDevices::windowsFonts(
+    Arial = grDevices::windowsFont("Arial")
+  )
+}
+
+cat("\n>>> RUNNING DISEASE-SPECIFIC EXTREME Z-SCORE ANALYSIS WITH TOTAL AND SMALL FIGURES <<<\n")
+
+# ============================================================
+# 2. Paths
+# ============================================================
+
+in_dir  <- "data"
+in_file <- file.path(in_dir, "all_data_used_for_analysis_20260709.xlsx")
+
+out_dir <- file.path("results", "extreme_analyses", "EDSS")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+small_fig_dir <- file.path(out_dir, "Small_figures")
+dir.create(small_fig_dir, recursive = TRUE, showWarnings = FALSE)
+
+# ============================================================
+# 3. Read data
+# ============================================================
+
+if (!file.exists(in_file)) {
+  stop(paste0("Input file not found:\n", in_file))
+}
+
+data_final <- openxlsx::read.xlsx(in_file)
+data_final[data_final == ""] <- NA
+
+names(data_final) <- trimws(names(data_final))
+names(data_final) <- make.unique(names(data_final), sep = "_dup")
+
+cat("\nOriginal diagnosis categories:\n")
+print(table(data_final$Diagnosis, useNA = "ifany"))
+
+# ============================================================
+# 4. Variable settings
+# ============================================================
+
+diagnosis_var <- "Diagnosis"
+age_var <- "Age"
+sex_var <- "Sex"
+
+# ------------------------------------------------------------
+# Clinical variables
+# ------------------------------------------------------------
+# Use EDSS by default.
+# Add column names here to analyze other clinical variables.
+# clinical_vars_all <- c("EDSS", "MMSE", "MoCA", "UPDRS_III")
+# Variables absent from the data are skipped.
+
+clinical_vars_all <- c("EDSS")
+
+clinical_vars <- clinical_vars_all[clinical_vars_all %in% names(data_final)]
+
+if (length(clinical_vars) == 0) {
+  stop(
+    paste0(
+      "None of the clinical variables were found in the data.\n",
+      "Please edit clinical_vars_all. Current setting: ",
+      paste(clinical_vars_all, collapse = ", ")
+    )
+  )
+}
+
+cat("\nClinical variables to analyze:\n")
+print(clinical_vars)
+
+# ------------------------------------------------------------
+# Imaging variable mapping
+# ------------------------------------------------------------
+
+target_display_map <- c(
+  "APD1_Zscore"  = "C1 APD",
+  "APD2_Zscore"  = "C2 APD",
+  "APD3_Zscore"  = "C3 APD",
+  "APD_Zscore"   = "C1-C3 APD",
+  "CSA1_Zscore"  = "C1 CSA",
+  "CSA2_Zscore"  = "C2 CSA",
+  "CSA3_Zscore"  = "C3 CSA",
+  "MUCCA_Zscore" = "MUCCA",
+  "RLD1_Zscore"  = "C1 RLD",
+  "RLD2_Zscore"  = "C2 RLD",
+  "RLD3_Zscore"  = "C3 RLD",
+  "RLD_Zscore"   = "C1-C3 RLD"
+)
+
+target_order_all <- c(
+  
+  "MUCCA_Zscore","CSA1_Zscore","CSA2_Zscore","CSA3_Zscore", 
+  "APD_Zscore", "APD1_Zscore","APD2_Zscore","APD3_Zscore", 
+  "RLD_Zscore","RLD1_Zscore","RLD2_Zscore","RLD3_Zscore"
+)
+
+display_to_var <- setNames(names(target_display_map), target_display_map)
+
+# ============================================================
+# 5. Specify disease and measure combinations
+# ============================================================
+# Analyze extreme scores for the combinations listed below.
+
+analysis_plan_raw <- dplyr::bind_rows(
+  data.frame(
+    Disease_Label = "MS",
+    Imaging_Display = c(
+      "C2 CSA",
+      "C3 CSA",
+      "MUCCA",
+      "C2 APD",
+      "C3 APD",
+      "C1-C3 APD"
+    ),
+    stringsAsFactors = FALSE
+  ),
+  data.frame(
+    Disease_Label = "NMOSD",
+    Imaging_Display = c(
+      "C2 CSA",
+      "C3 CSA",
+      "MUCCA",
+      "C2 APD",
+      "C3 APD",
+      "C1 RLD"
+    ),
+    stringsAsFactors = FALSE
+  ),
+  data.frame(
+    Disease_Label = "MOGAD",
+    Imaging_Display = c(
+      "C1 APD",
+      "C1-C3 APD"
+    ),
+    stringsAsFactors = FALSE
+  )
+)
+
+analysis_plan_raw <- analysis_plan_raw %>%
+  mutate(
+    Imaging = unname(display_to_var[Imaging_Display])
+  )
+
+# ------------------------------------------------------------
+# Diagnosis label mapping
+# ------------------------------------------------------------
+
+diagnosis_code_map <- list(
+  MS    = c("MS"),
+  NMOSD = c("AQP4Pos_NMOSD", "NMOSD"),
+  MOGAD = c("MOGAD")
+)
+
+disease_order <- c("MS", "NMOSD", "MOGAD")
+
+# ============================================================
+# 6. Preprocess data
+# ============================================================
+
+if (!(diagnosis_var %in% names(data_final))) {
+  stop(paste0("Diagnosis column not found: ", diagnosis_var))
+}
+
+if (!(age_var %in% names(data_final))) {
+  stop(paste0("Age column not found: ", age_var))
+}
+
+if (!(sex_var %in% names(data_final))) {
+  stop(paste0("Sex column not found: ", sex_var))
+}
+
+data_final[[diagnosis_var]] <- trimws(as.character(data_final[[diagnosis_var]]))
+
+# Assign a harmonized diagnosis label to each participant.
+data_final$Disease_Label <- NA_character_
+
+for (lab in names(diagnosis_code_map)) {
+  data_final$Disease_Label[
+    data_final[[diagnosis_var]] %in% diagnosis_code_map[[lab]]
+  ] <- lab
+}
+
+# Check that the planned imaging columns exist.
+analysis_plan <- analysis_plan_raw %>%
+  mutate(
+    Imaging_exists = Imaging %in% names(data_final),
+    Disease_exists = Disease_Label %in% unique(data_final$Disease_Label)
+  )
+
+skipped_plan <- analysis_plan %>%
+  filter(!Imaging_exists | !Disease_exists)
+
+if (nrow(skipped_plan) > 0) {
+  cat("\nSkipped disease and measure combinations due to missing columns or diagnosis labels:\n")
+  print(skipped_plan)
+}
+
+analysis_plan <- analysis_plan %>%
+  filter(Imaging_exists, Disease_exists) %>%
+  mutate(
+    Disease_Label = factor(Disease_Label, levels = disease_order),
+    Imaging = factor(Imaging, levels = target_order_all)
+  ) %>%
+  arrange(Disease_Label, Imaging)
+
+if (nrow(analysis_plan) == 0) {
+  stop("No valid disease-metric pairs remain after checking column names and diagnosis labels.")
+}
+
+target_imaging_vars <- unique(as.character(analysis_plan$Imaging))
+target_imaging_vars <- target_imaging_vars[!is.na(target_imaging_vars)]
+
+# Keep the target diagnoses and required columns.
+vars_needed <- unique(c(
+  diagnosis_var,
+  "Disease_Label",
+  age_var,
+  sex_var,
+  target_imaging_vars,
+  clinical_vars
+))
+
+analysis_data <- data_final %>%
+  filter(!is.na(Disease_Label)) %>%
+  dplyr::select(any_of(vars_needed))
+
+# Convert numeric variables.
+numeric_vars <- unique(c(age_var, target_imaging_vars, clinical_vars))
+
+for (v in numeric_vars) {
+  if (v %in% names(analysis_data)) {
+    analysis_data[[v]] <- suppressWarnings(as.numeric(analysis_data[[v]]))
+  }
+}
+
+# Sex coding: Male = 1, Female = 0.
+analysis_data[[sex_var]] <- ifelse(
+  analysis_data[[sex_var]] %in% c("Male", "male", "M", "m", "\u7537", 1, "1"), 1,
+  ifelse(
+    analysis_data[[sex_var]] %in% c("Female", "female", "F", "f", "\u5973", 0, "0"), 0,
+    NA
+  )
+)
+
+cat("\nDiagnosis distribution in the analysis data:\n")
+print(table(analysis_data$Disease_Label, useNA = "ifany"))
+
+# ============================================================
+# 7. Grouping and statistical functions
+# ============================================================
+
+group_fill_colors <- c(
+  "Extreme negative (<-1.96)"   = "#3E6FA3",
+  "within normative range (-1.96 to 1.96)" = "#D0D0D0",
+  "extreme positive (>1.96)"   = "#C85A54"
+)
+group_levels <- c(
+  "Extreme negative (<-1.96)",
+  "within normative range (-1.96 to 1.96)",
+  "extreme positive (>1.96)"
+)
+
+pairwise_comparisons <- list(
+  c("Extreme negative (<-1.96)", "within normative range (-1.96 to 1.96)"),
+  c("within normative range (-1.96 to 1.96)", "extreme positive (>1.96)"),
+  c("Extreme negative (<-1.96)", "extreme positive (>1.96)")
+)
+
+pair_label_map <- c(
+  "Extreme negative (<-1.96) vs within normative range (-1.96 to 1.96)" = "Extreme negative vs within normative range",
+  "within normative range (-1.96 to 1.96) vs extreme positive (>1.96)" = "within normative range vs extreme positive",
+  "Extreme negative (<-1.96) vs extreme positive (>1.96)"   = "Extreme negative vs extreme positive"
+)
+
+assign_z_group <- function(x) {
+  dplyr::case_when(
+    is.na(x)  ~ NA_character_,
+    x < -1.96 ~ "Extreme negative (<-1.96)",
+    x > 1.96  ~ "extreme positive (>1.96)",
+    TRUE      ~ "within normative range (-1.96 to 1.96)"
+  )
+}
+
+p_to_stars <- function(p) {
+  dplyr::case_when(
+    is.na(p)  ~ "",
+    p < 0.001 ~ "***",
+    p < 0.01  ~ "**",
+    p < 0.05  ~ "*",
+    TRUE      ~ ""
+  )
+}
+
+format_p <- function(p) {
+  ifelse(
+    is.na(p), "NA",
+    ifelse(p < 0.001, "<0.001", sprintf("%.3f", p))
+  )
+}
+
+min_n_for_comparison <- 10
+
+# ============================================================
+# 8. Pairwise comparisons of three groups adjusted for age and sex
+# ============================================================
+
+group_results <- data.frame()
+
+for (ii in seq_len(nrow(analysis_plan))) {
+
+  disease_label_i <- as.character(analysis_plan$Disease_Label[ii])
+  ivar <- as.character(analysis_plan$Imaging[ii])
+  ivar_display <- as.character(analysis_plan$Imaging_Display[ii])
+
+  for (cvar in clinical_vars) {
+
+    disease_data <- analysis_data %>%
+      filter(
+        Disease_Label == disease_label_i,
+        !is.na(.data[[ivar]]),
+        !is.na(.data[[cvar]]),
+        !is.na(.data[[age_var]]),
+        !is.na(.data[[sex_var]])
+      ) %>%
+      mutate(
+        Zscore_Group = factor(
+          assign_z_group(.data[[ivar]]),
+          levels = group_levels
+        )
+      )
+
+    temp_all <- disease_data %>%
+      dplyr::select(
+        Zscore_Group,
+        Clinical_Value = all_of(cvar),
+        Age = all_of(age_var),
+        Sex = all_of(sex_var)
+      ) %>%
+      filter(!is.na(Zscore_Group), !is.na(Clinical_Value))
+
+    n_low  <- sum(temp_all$Zscore_Group == group_levels[1])
+    n_mid  <- sum(temp_all$Zscore_Group == group_levels[2])
+    n_high <- sum(temp_all$Zscore_Group == group_levels[3])
+
+    for (pair in pairwise_comparisons) {
+
+      g1 <- pair[1]
+      g2 <- pair[2]
+
+      temp <- temp_all %>%
+        filter(Zscore_Group %in% c(g1, g2)) %>%
+        droplevels()
+
+      n_g1 <- sum(temp$Zscore_Group == g1)
+      n_g2 <- sum(temp$Zscore_Group == g2)
+
+      row_base <- data.frame(
+        Disease_Label     = disease_label_i,
+        Imaging           = ivar,
+        Imaging_Display   = ivar_display,
+        Clinical          = cvar,
+        Group1            = g1,
+        Group2            = g2,
+        Comparison        = paste0(g1, " vs ", g2),
+        N_ExtremeLow      = n_low,
+        N_Middle          = n_mid,
+        N_ExtremeHigh     = n_high,
+        N_Group1          = n_g1,
+        N_Group2          = n_g2,
+        Median_Group1     = NA_real_,
+        IQR_Group1        = NA_real_,
+        Median_Group2     = NA_real_,
+        IQR_Group2        = NA_real_,
+        W_Statistic       = NA_real_,
+        P_Value           = NA_real_,
+        P_Value_Adjusted  = NA_real_,
+        P_Value_Holm      = NA_real_,
+        Effect_r          = NA_real_,
+        Test_Method       = NA_character_,
+        stringsAsFactors  = FALSE
+      )
+
+      if (n_g1 == 0 || n_g2 == 0) {
+        row_base$Test_Method <- "Skipped: one comparison group has no data"
+        group_results <- rbind(group_results, row_base)
+        next
+      }
+
+      vals_g1 <- temp$Clinical_Value[temp$Zscore_Group == g1]
+      vals_g2 <- temp$Clinical_Value[temp$Zscore_Group == g2]
+
+      row_base$Median_Group1 <- round(median(vals_g1, na.rm = TRUE), 3)
+      row_base$IQR_Group1    <- round(IQR(vals_g1, na.rm = TRUE), 3)
+      row_base$Median_Group2 <- round(median(vals_g2, na.rm = TRUE), 3)
+      row_base$IQR_Group2    <- round(IQR(vals_g2, na.rm = TRUE), 3)
+
+      if (n_g1 < min_n_for_comparison || n_g2 < min_n_for_comparison) {
+        row_base$Test_Method <- paste0("At least one group has n < ", min_n_for_comparison, "; comparison skipped")
+        group_results <- rbind(group_results, row_base)
+        next
+      }
+
+      # Wilcoxon test
+      wtest <- tryCatch(
+        wilcox.test(Clinical_Value ~ Zscore_Group, data = temp, exact = FALSE, correct = TRUE),
+        error = function(e) NULL
+      )
+
+      if (is.null(wtest)) {
+        row_base$Test_Method <- "Wilcoxon test failed"
+        group_results <- rbind(group_results, row_base)
+        next
+      }
+
+      p_val_unadjusted <- wtest$p.value
+      w_stat <- as.numeric(wtest$statistic)
+      p_safe <- max(p_val_unadjusted, 1e-300)
+
+      z_val <- qnorm(p_safe / 2, lower.tail = FALSE) *
+        ifelse(w_stat > (n_g1 * n_g2 / 2), 1, -1)
+      r_eff <- abs(z_val) / sqrt(n_g1 + n_g2)
+
+      # GLM with Age + Sex adjustment
+      temp$Zscore_Group_Binary <- ifelse(temp$Zscore_Group == g2, 1, 0)
+
+      glm_model <- tryCatch(
+        glm(
+          Clinical_Value ~ Zscore_Group_Binary + Age + Sex,
+          data = temp,
+          family = gaussian()
+        ),
+        error = function(e) NULL
+      )
+
+      if (!is.null(glm_model)) {
+        glm_summary <- summary(glm_model)
+        if ("Zscore_Group_Binary" %in% rownames(glm_summary$coefficients)) {
+          p_val_adjusted <- glm_summary$coefficients["Zscore_Group_Binary", 4]
+        } else {
+          p_val_adjusted <- NA_real_
+        }
+      } else {
+        p_val_adjusted <- NA_real_
+      }
+
+      row_base$W_Statistic      <- round(w_stat, 3)
+      row_base$P_Value          <- p_val_unadjusted
+      row_base$P_Value_Adjusted <- p_val_adjusted
+      row_base$Effect_r         <- round(r_eff, 3)
+      row_base$Test_Method      <- paste0("Wilcoxon + GLM(Age+Sex adjusted); both groups n >= ", min_n_for_comparison)
+
+      group_results <- rbind(group_results, row_base)
+    }
+  }
+}
+
+if (nrow(group_results) == 0) {
+  stop("No results generated. Please check diagnosis labels, clinical variables, and imaging variables.")
+}
+
+# ============================================================
+# 9. Holm adjustment and result formatting
+# ============================================================
+
+group_results <- group_results %>%
+  group_by(Disease_Label, Imaging, Clinical) %>%
+  mutate(
+    P_Value_Holm = {
+      out <- rep(NA_real_, dplyr::n())
+      idx <- which(!is.na(P_Value_Adjusted))
+      if (length(idx) > 0) {
+        out[idx] <- p.adjust(P_Value_Adjusted[idx], method = "holm")
+      }
+      out
+    }
+  ) %>%
+  ungroup() %>%
+  mutate(
+    Significance = p_to_stars(P_Value),
+    Significance_Adjusted = p_to_stars(P_Value_Adjusted),
+    Significance_Holm = p_to_stars(P_Value_Holm),
+    Effect_Magnitude = case_when(
+      is.na(Effect_r) ~ NA_character_,
+      Effect_r >= 0.5 ~ "Large",
+      Effect_r >= 0.3 ~ "Medium",
+      Effect_r >= 0.1 ~ "Small",
+      Effect_r < 0.1  ~ "Negligible"
+    ),
+    Direction = case_when(
+      is.na(Median_Group1) | is.na(Median_Group2) ~ NA_character_,
+      Median_Group1 > Median_Group2               ~ "Group1 > Group2",
+      Median_Group1 < Median_Group2               ~ "Group1 < Group2",
+      TRUE                                        ~ "Group1 = Group2"
+    ),
+    Delta_Median = Median_Group1 - Median_Group2,
+    Comparison_Short = dplyr::recode(Comparison, !!!pair_label_map),
+    P_Value_Formatted = format_p(P_Value),
+    P_Value_Adjusted_Formatted = format_p(P_Value_Adjusted),
+    P_Value_Holm_Formatted = format_p(P_Value_Holm)
+  ) %>%
+  mutate(
+    Disease_Label = factor(Disease_Label, levels = disease_order),
+    Imaging = factor(Imaging, levels = target_order_all)
+  ) %>%
+  arrange(Clinical, Disease_Label, Imaging, Comparison)
+
+# ============================================================
+# 10. Save statistical results
+# ============================================================
+
+all_results_out <- group_results %>%
+  dplyr::select(
+    Disease_Label,
+    Clinical,
+    Imaging,
+    Imaging_Display,
+    Group1,
+    Group2,
+    Comparison,
+    Comparison_Short,
+    N_ExtremeLow,
+    N_Middle,
+    N_ExtremeHigh,
+    N_Group1,
+    Median_Group1,
+    IQR_Group1,
+    N_Group2,
+    Median_Group2,
+    IQR_Group2,
+    W_Statistic,
+    P_Value,
+    Significance,
+    P_Value_Adjusted,
+    Significance_Adjusted,
+    P_Value_Holm,
+    Significance_Holm,
+    Effect_r,
+    Effect_Magnitude,
+    Direction,
+    Delta_Median,
+    Test_Method
+  ) %>%
+  arrange(Clinical, Disease_Label, Imaging, Comparison)
+
+plot_results_all <- all_results_out
+
+writexl::write_xlsx(
+  list(
+    All_Results = all_results_out,
+    Analysis_Plan = analysis_plan %>% mutate(Disease_Label = as.character(Disease_Label)),
+    Skipped_Plan = skipped_plan %>% mutate(Disease_Label = as.character(Disease_Label))
+  ),
+  file.path(out_dir, "DiseaseSpecific_ExtremeZscore_ThreeGroup_PairwiseComparison_AgeSexAdjusted_HolmWithinMetric.xlsx")
+)
+
+cat("\n=== Disease-specific extreme-score results saved ===\n")
+cat(file.path(out_dir, "DiseaseSpecific_ExtremeZscore_ThreeGroup_PairwiseComparison_AgeSexAdjusted_HolmWithinMetric.xlsx"), "\n")
+
+# Use only comparisons with Holm-adjusted p-values for plot annotations.
+plot_stats <- plot_results_all %>%
+  filter(!is.na(P_Value_Holm))
+
+# ============================================================
+# 11. Plot theme and helper functions
+# ============================================================
+
+theme_nature_panel <- function(base_size = 8,
+                               base_family = "Arial",
+                               show_x = TRUE,
+                               show_y = TRUE,
+                               show_title = FALSE,
+                               show_caption = TRUE,
+                               show_legend = TRUE) {
+  p <- theme_classic(base_size = base_size, base_family = base_family) +
+    theme(
+      plot.title = element_text(
+        size = 7.5,
+        face = "bold",
+        hjust = 0.5,
+        colour = "black",
+        margin = margin(b = 2)
+      ),
+      plot.caption = element_text(
+        size = 5.8,
+        hjust = 0.5,
+        colour = "black",
+        margin = margin(t = 3, r = 0, b = 0, l = 0)
+      ),
+      axis.title.x = element_blank(),
+      axis.title.y = element_text(
+        colour = "black", size = 7, margin = margin(r = 4)
+      ),
+      axis.text.x = element_blank(),
+      axis.ticks.x = element_blank(),
+      axis.text.y = element_text(
+        colour = "black", size = 7
+      ),
+      axis.line.x = element_line(linewidth = 0.35, colour = "#222222"),
+      axis.line.y = element_line(linewidth = 0.35, colour = "#222222"),
+      axis.ticks.y = element_line(linewidth = 0.30, colour = "#222222"),
+      panel.grid = element_blank(),
+      plot.margin = margin(1, 10, 1, 1, unit = "pt"),
+      legend.position = "top",
+      legend.title = element_blank(),
+      legend.text = element_text(size = 8, colour = "black"),
+      legend.key.height = unit(3.2, "mm"),
+      legend.key.width  = unit(5.2, "mm")
+    )
+
+  if (!show_title) {
+    p <- p + theme(plot.title = element_blank())
+  }
+
+  if (!show_caption) {
+    p <- p + theme(plot.caption = element_blank())
+  }
+
+  if (!show_legend) {
+    p <- p + theme(legend.position = "none")
+  }
+
+  if (!show_x) {
+    p <- p + theme(
+      axis.title.x = element_blank(),
+      axis.text.x  = element_blank(),
+      axis.ticks.x = element_blank(),
+      axis.line.x  = element_blank()
+    )
+  }
+
+  if (!show_y) {
+    p <- p + theme(
+      axis.title.y = element_blank(),
+      axis.text.y  = element_blank(),
+      axis.ticks.y = element_blank(),
+      axis.line.y  = element_blank()
+    )
+  }
+
+  return(p)
+}
+
+make_empty_panel <- function(feat_lab, y_lims, y_lab,
+                             show_y = FALSE,
+                             show_x = TRUE,
+                             title_text = NULL,
+                             show_caption = TRUE,
+                             show_legend = TRUE) {
+  p <- ggplot() +
+    annotate(
+      "text",
+      x = 2, y = mean(y_lims), label = "Insufficient data",
+      size = 3.2, colour = "#999999"
+    ) +
+    coord_cartesian(xlim = c(0.5, 3.5), ylim = y_lims, clip = "off") +
+    labs(
+      title = title_text,
+      caption = feat_lab,
+      y = if (show_y) y_lab else NULL
+    ) +
+    theme_nature_panel(
+      show_x = show_x,
+      show_y = show_y,
+      show_title = !is.null(title_text),
+      show_caption = show_caption,
+      show_legend = show_legend
+    )
+
+  return(p)
+}
+
+make_nature_panel <- function(metric_i,
+                              disease_label_i,
+                              feat_lab,
+                              raw_data,
+                              y_lims,
+                              cvar,
+                              stat_data,
+                              show_y = FALSE,
+                              show_x = FALSE,
+                              title_text = NULL,
+                              show_caption = TRUE,
+                              show_legend = TRUE) {
+
+  plot_dat <- raw_data %>%
+    filter(
+      Disease_Label == disease_label_i,
+      !is.na(.data[[metric_i]]),
+      !is.na(.data[[cvar]])
+    ) %>%
+    mutate(
+      Group_Plot = factor(
+        assign_z_group(.data[[metric_i]]),
+        levels = group_levels
+      )
+    ) %>%
+    filter(!is.na(Group_Plot)) %>%
+    dplyr::select(Group_Plot, Outcome = all_of(cvar))
+
+  if (nrow(plot_dat) == 0) {
+    return(
+      make_empty_panel(
+        feat_lab = feat_lab,
+        y_lims = y_lims,
+        y_lab = cvar,
+        show_y = show_y,
+        show_x = show_x,
+        title_text = title_text,
+        show_caption = show_caption,
+        show_legend = show_legend
+      )
+    )
+  }
+
+  stat_df <- stat_data %>%
+    filter(
+      Disease_Label == disease_label_i,
+      Imaging == metric_i,
+      Clinical == cvar
+    ) %>%
+    mutate(
+      x1 = case_when(
+        Group1 == "Extreme negative (<-1.96)"   ~ 1,
+        Group1 == "within normative range (-1.96 to 1.96)" ~ 2,
+        Group1 == "extreme positive (>1.96)"   ~ 3
+      ),
+      x2 = case_when(
+        Group2 == "Extreme negative (<-1.96)"   ~ 1,
+        Group2 == "within normative range (-1.96 to 1.96)" ~ 2,
+        Group2 == "extreme positive (>1.96)"   ~ 3
+      ),
+      stars = p_to_stars(P_Value_Holm)
+    ) %>%
+    filter(stars != "")
+
+  y_top <- y_lims[2]
+  y_bottom <- y_lims[1]
+  y_rng <- y_top - y_bottom
+
+  if (nrow(stat_df) > 0) {
+    stat_df <- stat_df %>%
+      rowwise() %>%
+      mutate(
+        pair_type = case_when(
+          x1 == 1 & x2 == 2 ~ "low_mid",
+          x1 == 2 & x2 == 3 ~ "mid_high",
+          x1 == 1 & x2 == 3 ~ "low_high",
+          TRUE ~ "other"
+        )
+      ) %>%
+      ungroup() %>%
+      mutate(
+        y = case_when(
+          pair_type == "low_mid"  ~ y_top - 0.18 * y_rng,
+          pair_type == "mid_high" ~ y_top - 0.12 * y_rng,
+          pair_type == "low_high" ~ y_top - 0.06 * y_rng,
+          TRUE                    ~ y_top - 0.18 * y_rng
+        ),
+        y_text = y + 0.010 * y_rng
+      )
+  }
+
+  p <- ggplot(plot_dat, aes(x = Group_Plot, y = Outcome, fill = Group_Plot)) +
+    geom_violin(
+      width = 0.85,
+      trim = TRUE,
+      colour = NA,
+      alpha = 0.4,
+      show.legend = TRUE
+    ) +
+    geom_boxplot(
+      width = 0.18,
+      outlier.shape = NA,
+      fill = "white",
+      colour = "#222222",
+      linewidth = 0.32,
+      show.legend = FALSE
+    ) +
+    geom_jitter(
+      aes(color = Group_Plot),
+      width = 0.06,
+      size = 0.75,
+      alpha = 0.35,
+      show.legend = FALSE
+    ) +
+    stat_summary(
+      fun = median,
+      geom = "point",
+      shape = 21,
+      size = 1.15,
+      fill = "white",
+      colour = "black",
+      stroke = 0.42,
+      show.legend = FALSE
+    ) +
+    scale_x_discrete(labels = c("", "", ""), drop = FALSE) +
+    scale_fill_manual(values = group_fill_colors, drop = FALSE) +
+    scale_color_manual(values = group_fill_colors, guide = "none", drop = FALSE) +
+    coord_cartesian(
+      ylim = y_lims,
+      clip = "off"
+    ) +
+    labs(
+      title = title_text,
+      caption = feat_lab,
+      y = if (show_y) cvar else NULL
+    ) +
+    theme_nature_panel(
+      show_x = show_x,
+      show_y = show_y,
+      show_title = !is.null(title_text),
+      show_caption = show_caption,
+      show_legend = show_legend
+    )
+
+  if (nrow(stat_df) > 0) {
+    for (i in seq_len(nrow(stat_df))) {
+      p <- p +
+        annotate(
+          "segment",
+          x = stat_df$x1[i], xend = stat_df$x2[i],
+          y = stat_df$y[i], yend = stat_df$y[i],
+          linewidth = 0.45, colour = "#333333"
+        ) +
+        annotate(
+          "segment",
+          x = stat_df$x1[i], xend = stat_df$x1[i],
+          y = stat_df$y[i] - 0.012 * y_rng, yend = stat_df$y[i],
+          linewidth = 0.45, colour = "#333333"
+        ) +
+        annotate(
+          "segment",
+          x = stat_df$x2[i], xend = stat_df$x2[i],
+          y = stat_df$y[i] - 0.012 * y_rng, yend = stat_df$y[i],
+          linewidth = 0.45, colour = "#333333"
+        ) +
+        annotate(
+          "text",
+          x = (stat_df$x1[i] + stat_df$x2[i]) / 2,
+          y = stat_df$y_text[i],
+          label = stat_df$stars[i],
+          size = 9 / ggplot2::.pt,
+          colour = "#222222"
+        )
+    }
+  }
+
+  return(p)
+}
+
+make_row_label_plot <- function(label_text) {
+  ggplot() +
+    annotate(
+      "text",
+      x = 0.5, y = 0.5,
+      label = label_text,
+      size = 1.8,
+      fontface = "bold",
+      family = "Arial",
+      colour = "black",
+      angle = 270
+    ) +
+    xlim(0, 1) + ylim(0, 1) +
+    theme_void() +
+    theme(
+      plot.margin = margin(0, 0, 0, 0, unit = "pt")
+    )
+}
+
+# Blank panels pad each disease row to the same number of columns.
+# This keeps the two MOGAD measures from stretching horizontally.
+make_spacer_panel <- function() {
+  ggplot() +
+    theme_void() +
+    theme(
+      plot.margin = margin(0, 0, 0, 0, unit = "pt")
+    )
+}
+
+# ============================================================
+# 12. Generate summary and individual figures
+# ============================================================
+
+for (cvar in clinical_vars) {
+
+  cat("\n============================\n")
+  cat("Processing clinical variable: ", cvar, "\n")
+  cat("============================\n")
+
+  if (all(is.na(analysis_data[[cvar]]))) {
+    cat(">>> ", cvar, " has no observed values; plot skipped.\n", sep = "")
+    next
+  }
+
+  cvar_plot_stats <- plot_stats %>%
+    filter(Clinical == cvar) %>%
+    mutate(
+      Disease_Label = factor(Disease_Label, levels = disease_order),
+      Imaging = factor(as.character(Imaging), levels = target_order_all)
+    )
+
+  selected_rows <- analysis_plan %>%
+    mutate(
+      Disease_Label = as.character(Disease_Label),
+      Imaging = as.character(Imaging)
+    )
+
+  # Set the y-axis range using nonmissing values for the selected diagnoses.
+  y_data <- analysis_data %>%
+    filter(Disease_Label %in% selected_rows$Disease_Label) %>%
+    pull(.data[[cvar]])
+
+  y_data <- y_data[!is.na(y_data)]
+
+  if (length(y_data) == 0) {
+    cat(">>> ", cvar, " has no observed values in the target diseases; plot skipped.\n", sep = "")
+    next
+  }
+
+  global_y_min <- min(y_data, na.rm = TRUE)
+  global_y_max <- max(y_data, na.rm = TRUE)
+  global_y_rng <- ifelse(global_y_max == global_y_min, 1, global_y_max - global_y_min)
+
+  global_y_lims <- c(
+    global_y_min - 0.04 * global_y_rng,
+    global_y_max + 0.28 * global_y_rng
+  )
+
+  # ------------------------------------------------------------
+  # 12.Summary figure: one row per disease with its selected measures.
+  # ------------------------------------------------------------
+
+  disease_row_plots <- list()
+
+  # Use the same number of measure columns per row to keep panel widths equal.
+  max_metric_n <- max(table(selected_rows$Disease_Label))
+
+  for (d in disease_order) {
+
+    plan_d <- selected_rows %>%
+      filter(Disease_Label == d) %>%
+      arrange(factor(Imaging, levels = target_order_all))
+
+    if (nrow(plan_d) == 0) {
+      next
+    }
+
+    row_panels <- list()
+
+    for (i in seq_len(nrow(plan_d))) {
+
+      metric_i <- plan_d$Imaging[i]
+      feat_lab <- plan_d$Imaging_Display[i]
+
+      row_panels[[i]] <- make_nature_panel(
+        metric_i        = metric_i,
+        disease_label_i = d,
+        feat_lab         = feat_lab,
+        raw_data         = analysis_data,
+        y_lims           = global_y_lims,
+        cvar             = cvar,
+        stat_data        = cvar_plot_stats,
+        show_y           = (i == 1),
+        show_x           = TRUE,
+        title_text       = NULL,
+        show_caption    = TRUE,
+        show_legend     = TRUE
+      )
+    }
+
+    # Pad each disease row with blank panels.
+    # Patchwork otherwise stretches rows with fewer measures, such as MOGAD.
+    n_missing_panels <- max_metric_n - length(row_panels)
+
+    if (n_missing_panels > 0) {
+      row_panels <- c(
+        row_panels,
+        lapply(seq_len(n_missing_panels), function(x) make_spacer_panel())
+      )
+    }
+
+    label_plot <- make_row_label_plot(d)
+
+    disease_row_plots[[length(disease_row_plots) + 1]] <- wrap_plots(
+      c(row_panels, list(label_plot)),
+      nrow = 1,
+      widths = c(rep(1, max_metric_n), 0.12)
+    )
+  }
+
+  combined_plot <- wrap_plots(disease_row_plots, ncol = 1) +
+    plot_layout(guides = "collect") &
+    theme(
+      legend.position = "top",
+      legend.justification = "center",
+      legend.margin = margin(t = 0, r = 0, b = -3, l = 0),
+      legend.box.margin = margin(t = 0, r = 0, b = -4, l = 0)
+    )
+
+  total_tiff_file <- file.path(
+    out_dir,
+    paste0(cvar, "_DiseaseSpecific_SelectedMetrics_ThreeGroups_AgeSexAdjusted_Holm_TotalFigure.tiff")
+  )
+
+  total_png_file <- file.path(
+    out_dir,
+    paste0(cvar, "_DiseaseSpecific_SelectedMetrics_ThreeGroups_AgeSexAdjusted_Holm_TotalFigure.png")
+  )
+
+  total_pdf_file <- file.path(
+    out_dir,
+    paste0(cvar, "_DiseaseSpecific_SelectedMetrics_ThreeGroups_AgeSexAdjusted_Holm_TotalFigure.pdf")
+  )
+
+  fig_width_cm <- 5.5
+  fig_height_cm <- 6
+
+  ggsave(
+    filename = total_tiff_file,
+    plot = combined_plot,
+    width = fig_width_cm,
+    height = fig_height_cm,
+    units = "cm",
+    dpi = 600,
+    bg = "white",
+    compression = "lzw"
+  )
+
+  ggsave(
+    filename = total_png_file,
+    plot = combined_plot,
+    width = fig_width_cm,
+    height = fig_height_cm,
+    units = "cm",
+    dpi = 600,
+    bg = "white"
+  )
+
+  ggsave(
+    filename = total_pdf_file,
+    plot = combined_plot,
+    width = fig_width_cm,
+    height = fig_height_cm,
+    units = "cm",
+    device = grDevices::cairo_pdf,
+    bg = "white"
+  )
+
+  cat("\n", cvar, " summary figure saved:\n", sep = "")
+  cat(total_tiff_file, "\n")
+
+  # ------------------------------------------------------------
+  # ------------------------------------------------------------
+  # ------------------------------------------------------------
+  # ------------------------------------------------------------
+  # 12.Individual figures
+  # One figure per disease and clinical scale, containing all selected imaging measures.
+  # Each small figure is 14 mm wide and 2.5 mm high.
+  # ------------------------------------------------------------
+  
+  individual_fig_dir_cvar <- file.path(small_fig_dir, cvar)
+  dir.create(individual_fig_dir_cvar, recursive = TRUE, showWarnings = FALSE)
+  
+  for (d in disease_order) {
+    
+    plan_d <- selected_rows %>%
+      filter(Disease_Label == d) %>%
+      arrange(factor(Imaging, levels = target_order_all))
+    
+    if (nrow(plan_d) == 0) next
+    
+    cat("\nGenerating individual figure: ", d, " | ", cvar, "\n")
+    
+    panel_list <- list()
+    
+    for (i in seq_len(nrow(plan_d))) {
+      
+      metric_i        <- plan_d$Imaging[i]
+      metric_display_i <- plan_d$Imaging_Display[i]
+      
+      panel_list[[i]] <- make_nature_panel(
+        metric_i        = metric_i,
+        disease_label_i = d,
+        feat_lab         = metric_display_i,
+        raw_data         = analysis_data,
+        y_lims           = global_y_lims,
+        cvar             = cvar,
+        stat_data        = cvar_plot_stats,
+        
+        # For vertical stacks, keep only the top y-axis label.
+        show_y           = (i == 1),
+        show_x           = TRUE,
+        
+        # Display the disease name once as the figure title after wrapping.
+        title_text       = NULL,
+        
+        show_caption     = TRUE,
+        show_legend      = FALSE
+      ) +
+        theme(
+          legend.position = "none",
+          plot.margin = margin(t = 1.0, r = 1.5, b = 0.8, l = 1.5, unit = "pt")
+        )
+    }
+    
+    # Stack the panels in a single column by default.
+    combined_small <- wrap_plots(panel_list, nrow = 1, heights = rep(1, length(panel_list))) +
+      plot_annotation(title = d) &
+      theme(
+        plot.title = element_text(
+          size = 7,
+          face = "bold",
+          hjust = 0.5,
+          margin = margin(b = 1.0)
+        )
+      ) &
+      theme(
+        plot.margin = margin(t = 1.0, r = 2.0, b = 1.0, l = 2.0, unit = "pt"),
+        legend.position = "none"
+      )
+    
+    safe_name <- paste(d, cvar, sep = "_")
+    safe_name <- gsub("[^A-Za-z0-9_-]+", "_", safe_name)
+    safe_name <- gsub("_+", "_", safe_name)
+    safe_name <- gsub("^_|_$", "", safe_name)
+    
+    ggsave(
+      filename = file.path(individual_fig_dir_cvar, paste0(safe_name, ".tiff")),
+      plot = combined_small,
+      width = 14,
+      height = 2.5,
+      units = "cm",
+      dpi = 600,
+      bg = "white",
+      compression = "lzw",
+      limitsize = FALSE
+    )
+    
+    ggsave(
+      filename = file.path(individual_fig_dir_cvar, paste0(safe_name, ".png")),
+      plot = combined_small,
+      width = 14,
+      height = 2.5,
+      units = "cm",
+      dpi = 600,
+      bg = "white",
+      limitsize = FALSE
+    )
+    
+    ggsave(
+      filename = file.path(individual_fig_dir_cvar, paste0(safe_name, ".pdf")),
+      plot = combined_small,
+      width = 14,
+      height = 2.5,
+      units = "mm",
+      device = grDevices::cairo_pdf,
+      bg = "white",
+      limitsize = FALSE
+    )
+  }
+  
+  cat("\n", cvar, " individual disease figures saved to:\n", sep = "")
+  cat(individual_fig_dir_cvar, "\n")}
+
+# ============================================================
+# 13. Finish
+# ============================================================
+
+cat(
+  "\n>>> Analysis complete. Statistical results, summary figures, and individual figures saved.<<<\n"
+) 
