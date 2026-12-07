@@ -1,1 +1,1278 @@
 
+
+rm(list = ls())
+
+library(readxl)
+library(dplyr)
+library(ggplot2)
+library(doParallel)
+library(foreach)
+library(iterators)
+library(openxlsx)
+library(stringr)
+library(gamlss)
+library(reshape2)
+library(patchwork)
+library(extrafont)
+
+cat("\n========== Start ICV-fixed-effect modeling ==========\n")
+
+# ============================================================
+# 1. Path settings
+# ============================================================
+set.seed(123)
+repo_root <- normalizePath(".", winslash = "/", mustWork = TRUE)
+datapath <- file.path(repo_root, "data")
+setwd(datapath)
+
+source(file.path(repo_root, "scripts", "100.common-variables.r"))
+source(file.path(repo_root, "scripts", "101.common-functions.r"))
+source(file.path(repo_root, "scripts", "ZZZ_function.R"))
+source(file.path(repo_root, "scripts", "300.variables.r"))
+source(file.path(repo_root, "scripts", "301.functions.r"))
+
+# Save ICV-adjusted models separately to avoid overwriting models without ICV.
+savepath <- file.path(repo_root, "results", "icv_fixed")
+
+# Use a clinical workbook that contains the ICV column.
+
+clinical_datapath <- file.path(datapath, "new_final_list1_with_ICV_special_match.xlsx")
+
+MR_datapath <- file.path(datapath, "merged_spinal_data_260114.xlsx")
+
+var <- c("spinalcord")
+
+if (!dir.exists(savepath)) {
+  dir.create(savepath, recursive = TRUE)
+}
+
+# Whether to overwrite existing ICV-adjusted models.
+overwrite_existing <- TRUE
+
+# ============================================================
+# 2. Helper functions for formulas with ICV as a fixed effect
+# ============================================================
+
+build_fp_formula_icv <- function(poly_degree,
+                                 include_sex = TRUE,
+                                 include_random = FALSE) {
+  
+  terms <- c(
+    paste0("fp(Age, npoly = ", poly_degree, ")")
+  )
+  
+  if (include_sex) {
+    terms <- c(terms, "Sex")
+  }
+  
+  # ICV fixed effect
+  terms <- c(terms, "ICV")
+  
+  if (include_random) {
+    terms <- c(terms, "random(Site_ZZZ)")
+  }
+  
+  as.formula(
+    paste0("feature ~ ", paste(terms, collapse = " + "))
+  )
+}
+
+build_bfp_formula_icv <- function(power_vector,
+                                  include_sex = TRUE,
+                                  include_random = FALSE) {
+  
+  power_string <- paste(power_vector, collapse = ",")
+  
+  terms <- c(
+    paste0("bfpNA(Age, c(", power_string, "))")
+  )
+  
+  if (include_sex) {
+    terms <- c(terms, "Sex")
+  }
+  
+  # ICV fixed effect
+  terms <- c(terms, "ICV")
+  
+  if (include_random) {
+    terms <- c(terms, "random(Site_ZZZ)")
+  }
+  
+  as.formula(
+    paste0("feature ~ ", paste(terms, collapse = " + "))
+  )
+}
+
+# ============================================================
+# 3. Helper function for model structure selection: fit_model
+#    Include ICV as a fixed effect in mu and sigma.
+# ============================================================
+
+fit_model <- function(num) {
+  
+  i_poly <- list_par[num, "mu_poly"]
+  j_poly <- list_par[num, "sigma_poly"]
+  i_rnd  <- list_par[num, "mu_random"]
+  j_rnd  <- list_par[num, "sigma_random"]
+  
+  mu_formula <- build_fp_formula_icv(
+    poly_degree = i_poly,
+    include_sex = TRUE,
+    include_random = as.numeric(i_rnd) == 1
+  )
+  
+  sigma_formula <- build_fp_formula_icv(
+    poly_degree = j_poly,
+    include_sex = TRUE,
+    include_random = as.numeric(j_rnd) == 1
+  )
+  
+  model_try <- tryCatch(
+    {
+      gamlss(
+        formula = mu_formula,
+        sigma.formula = sigma_formula,
+        family = GG(
+          mu.link = "log",
+          sigma.link = "log",
+          nu.link = "identity"
+        ),
+        control = gamlss.control(),
+        data = data1
+      )
+    },
+    error = function(e) NULL
+  )
+  
+  if (is.null(model_try)) {
+    return(NULL)
+  }
+  
+  data.frame(
+    mu_poly = i_poly,
+    sigma_poly = j_poly,
+    mu_random = i_rnd,
+    sigma_random = j_rnd,
+    Global_Deviance = model_try$G.deviance,
+    AIC = model_try$aic,
+    SBC = model_try$sbc,
+    BIC = BIC(model_try)
+  )
+}
+
+# ============================================================
+# 4. Helper function for a prediction grid with ICV fixed at the healthy control mean
+# ============================================================
+
+make_prediction_grid <- function(model1,
+                                 data_fit,
+                                 num_length = 5000,
+                                 sex_values = c("Female", "Male"),
+                                 ICV_value,
+                                 what = c("mu", "sigma", "nu")) {
+  
+  what <- match.arg(what)
+  
+  coef_obj <- NULL
+  
+  if (what == "mu") {
+    coef_obj <- model1$mu.coefSmo[[1]]
+  }
+  
+  if (what == "sigma") {
+    coef_obj <- model1$sigma.coefSmo[[1]]
+  }
+  
+  if (what == "nu") {
+    coef_obj <- model1$nu.coefSmo[[1]]
+  }
+  
+  data3 <- list(
+    Age = seq(
+      min(data_fit$Age, na.rm = TRUE),
+      max(data_fit$Age, na.rm = TRUE),
+      length.out = num_length
+    ),
+    Sex = sex_values,
+    ICV = ICV_value
+  )
+  
+  if (!is.null(coef_obj) && !is.null(coef_obj$coef)) {
+    data3$Site_ZZZ <- names(coef_obj$coef)
+  }
+  
+  data4 <- do.call(what = expand.grid, args = data3)
+  
+  data4$Sex <- factor(data4$Sex, levels = levels(data_fit$Sex))
+  
+  if ("Site_ZZZ" %in% colnames(data4)) {
+    data4$Site_ZZZ <- factor(data4$Site_ZZZ, levels = levels(data_fit$Site_ZZZ))
+  }
+  
+  return(data4)
+}
+
+average_predicted_parameter <- function(pred, num_length) {
+  
+  pred <- suppressWarnings(as.numeric(pred))
+  
+  Seg <- floor(length(pred) / num_length)
+  
+  if (Seg < 1) {
+    stop("Prediction length is shorter than num_length.")
+  }
+  
+  pred <- pred[seq_len(Seg * num_length)]
+  
+  mat <- matrix(
+    pred,
+    nrow = num_length,
+    ncol = Seg
+  )
+  
+  out <- rowMeans(mat, na.rm = TRUE)
+  out[!is.finite(out)] <- NA_real_
+  
+  return(out)
+}
+
+get_p2_from_model <- function(model1,
+                              data_fit,
+                              num_length = 5000,
+                              sex_values = c("Female", "Male"),
+                              ICV_value) {
+  
+  # Make data1 from the model call available to predict.gamlss.
+  assign("data1", data_fit, envir = .GlobalEnv)
+  
+  data4_mu <- make_prediction_grid(
+    model1 = model1,
+    data_fit = data_fit,
+    num_length = num_length,
+    sex_values = sex_values,
+    ICV_value = ICV_value,
+    what = "mu"
+  )
+  
+  data4_sigma <- make_prediction_grid(
+    model1 = model1,
+    data_fit = data_fit,
+    num_length = num_length,
+    sex_values = sex_values,
+    ICV_value = ICV_value,
+    what = "sigma"
+  )
+  
+  data4_nu <- make_prediction_grid(
+    model1 = model1,
+    data_fit = data_fit,
+    num_length = num_length,
+    sex_values = sex_values,
+    ICV_value = ICV_value,
+    what = "nu"
+  )
+  
+  mu0 <- predict(model1, newdata = data4_mu, type = "response", what = "mu")
+  sigma0 <- predict(model1, newdata = data4_sigma, type = "response", what = "sigma")
+  nu0 <- predict(model1, newdata = data4_nu, type = "response", what = "nu")
+  
+  mu <- average_predicted_parameter(mu0, num_length)
+  sigma <- average_predicted_parameter(sigma0, num_length)
+  nu <- average_predicted_parameter(nu0, num_length)
+  
+  age_grid <- data4_mu$Age[seq_len(num_length)]
+  
+  valid <- is.finite(age_grid) &
+    is.finite(mu) &
+    is.finite(sigma) &
+    is.finite(nu) &
+    mu > 0 &
+    sigma > 0
+  
+  if (sum(valid) < 20) {
+    stop("Too few valid prediction points for centile calculation.")
+  }
+  
+  p2 <- zzz_cent(
+    obj = model1,
+    type = c("centiles"),
+    mu = mu[valid],
+    sigma = sigma[valid],
+    nu = nu[valid],
+    cent = c(0.5, 2.5, 50, 97.5, 99.5),
+    xname = "Age",
+    xvalues = age_grid[valid],
+    calibration = FALSE,
+    lpar = 3
+  )
+  
+  p2[, "sigma"] <- sigma[valid]
+  
+  colnames(p2) <- c(
+    "Age",
+    "lower99CI",
+    "lower95CI",
+    "median",
+    "upper95CI",
+    "upper99CI",
+    "sigma"
+  )
+  
+  if (nrow(p2) >= 2) {
+    step_age <- median(diff(p2$Age), na.rm = TRUE)
+    Grad_p2 <- (p2$median[2:nrow(p2)] - p2$median[1:(nrow(p2) - 1)]) / step_age
+    p2$Gradient1 <- c(Grad_p2, Grad_p2[length(Grad_p2)])
+  } else {
+    p2$Gradient1 <- NA_real_
+  }
+  
+  return(p2)
+}
+
+# ============================================================
+# 5. Handle unseen Site_ZZZ levels in prediction data
+# ============================================================
+
+fix_unseen_site_levels <- function(newdata, model1) {
+  
+  newdata$Sex <- as.factor(newdata$Sex)
+  newdata$Site_ZZZ <- as.factor(newdata$Site_ZZZ)
+  
+  for (sub in seq_len(nrow(newdata))) {
+    
+    if (!is.null(model1$mu.coefSmo[[1]]) &&
+        !is.null(model1$mu.coefSmo[[1]]$coef)) {
+      
+      if (!(newdata$Site_ZZZ[sub] %in% names(model1$mu.coefSmo[[1]]$coef))) {
+        newdata$Site_ZZZ[sub] <- names(
+          which.max(
+            abs(model1$mu.coefSmo[[1]]$coef -
+                  mean(model1$mu.coefSmo[[1]]$coef))
+          )
+        )
+      }
+    }
+    
+    if (!is.null(model1$sigma.coefSmo[[1]]) &&
+        !is.null(model1$sigma.coefSmo[[1]]$coef)) {
+      
+      if (!(newdata$Site_ZZZ[sub] %in% names(model1$sigma.coefSmo[[1]]$coef))) {
+        newdata$Site_ZZZ[sub] <- names(
+          which.max(
+            abs(model1$sigma.coefSmo[[1]]$coef -
+                  mean(model1$sigma.coefSmo[[1]]$coef))
+          )
+        )
+      }
+    }
+  }
+  
+  return(newdata)
+}
+
+# ============================================================
+# 6. Load clinical data before fitting
+# ============================================================
+
+setwd(datapath)
+
+data1 <- read.xlsx(clinical_datapath)
+
+data1[19] <- lapply(data1[19], as.numeric)
+data1[23:50] <- lapply(data1[23:50], as.numeric)
+data1[53] <- lapply(data1[53], as.numeric)
+data1[58:132] <- lapply(data1[58:132], as.numeric)
+
+data1$Site_ZZZ <- paste0(data1$Province, data1$Center, data1$Manufacturer)
+data1$Site_ZZZ <- as.factor(data1$Site_ZZZ)
+
+data1[, "Euler"] <- data1$euler_number_l + data1$euler_number_r
+data1[is.na(data1$Euler), "Euler"] <- -2
+
+Euler_bh <- data1[, "Euler"]
+Euler_bh <- Euler_bh[!is.na(Euler_bh)]
+median_Euler <- median(Euler_bh)
+low_Euler <- median_Euler - 2 * sd(Euler_bh[Euler_bh != -2])
+
+# ============================================================
+# Check and rescale ICV
+# ============================================================
+
+if (!("ICV" %in% colnames(data1))) {
+  stop("ICV column is missing in clinical data.")
+}
+
+data1$ICV <- as.numeric(data1$ICV)
+
+# Convert ICV from mm3 to units of 10^6 mm3 when needed.
+if (median(data1$ICV, na.rm = TRUE) > 100) {
+  data1$ICV <- data1$ICV / 1e6
+}
+
+cat(
+  sprintf(
+    "\nICV summary after scaling: mean = %.3f, sd = %.3f, range = [%.3f, %.3f]\n",
+    mean(data1$ICV, na.rm = TRUE),
+    sd(data1$ICV, na.rm = TRUE),
+    min(data1$ICV, na.rm = TRUE),
+    max(data1$ICV, na.rm = TRUE)
+  )
+)
+
+data1_original <- data1
+
+# ============================================================
+# 7. Main loop
+# ============================================================
+
+for (sheet in var) {
+  
+  setwd(datapath)
+  
+  MRI <- read_excel(MR_datapath, sheet = sheet)
+  
+  MRI_unique <- MRI %>%
+    distinct(Freesufer_Path2, Freesufer_Path3, .keep_all = TRUE)
+  
+  MRI <- MRI_unique
+  
+  MRI <- MRI[
+    MRI$Freesufer_Path2 != "Epilepsy_dicom_info_nii" &
+      MRI$Freesufer_Path2 != "ET" &
+      MRI$Freesufer_Path2 != "Guojibu_HC_nii" &
+      MRI$Freesufer_Path2 != "ZUOXINIAN_nii",
+  ]
+  
+  MRI <- MRI[!is.na(MRI$Freesufer_Path3), ]
+  MRI <- as.data.frame(MRI)
+  
+  rownames(MRI) <- paste0(MRI$Freesufer_Path2, MRI$Freesufer_Path3)
+  
+  if (str_detect(sheet, "spinalcord")) {
+    tem_feature <- colnames(MRI)[c(4:6, 8:10, 12:14, 19:24)]
+  }
+  
+  str <- sheet
+  
+  sheet_savepath <- paste0(savepath, "/", str)
+  
+  if (!dir.exists(sheet_savepath)) {
+    dir.create(sheet_savepath, recursive = TRUE)
+  }
+  
+  setwd(sheet_savepath)
+  
+  Z_data <- list()
+  Quant_data <- list()
+  plot_list <- list()
+  
+  for (i in tem_feature[1:length(tem_feature)]) {
+    
+    print(i)
+    
+    setwd(sheet_savepath)
+    
+    out_rds <- paste0(str, "_", i, "_ICV_loop_our_model.rds")
+    
+    if (file.exists(out_rds) && !overwrite_existing) {
+      print("file exist")
+      next
+    }
+    
+    setwd(datapath)
+    
+    data1 <- data1_original
+    
+    data1 <- data1 %>%
+      distinct(Freesufer_Path2, Freesufer_Path3, .keep_all = TRUE)
+    
+    site_count <- data1 %>%
+      group_by(Site_ZZZ) %>%
+      summarise(count = n(), .groups = "drop")
+    
+    site_count <- site_count[order(site_count$count), ]
+    
+    print(site_count)
+    
+    for (site in unique(site_count$Site_ZZZ)) {
+      if (site_count[site_count$Site_ZZZ == site, "count"] < 10) {
+        data1[data1$Site_ZZZ == site, "Database_included"] <- 0
+      }
+    }
+    
+    rownames(data1) <- paste0(data1$Freesufer_Path2, data1$Freesufer_Path3)
+    
+    inter_row <- intersect(rownames(data1), rownames(MRI))
+    
+    data1 <- cbind(data1[inter_row, ], MRI[inter_row, i])
+    
+    colnames(data1)[ncol(data1)] <- "tem_feature"
+    
+    data1[, "Euler"] <- data1$euler_number_l + data1$euler_number_r
+    data1[is.na(data1$Euler), "Euler"] <- -2
+    
+    all_data <- data1[
+      data1$Database_included == 1 &
+        data1$baseline == "baseline" &
+        (is.na(data1$Image_Quality_lab) | data1$Image_Quality_lab != 1),
+    ]
+    
+    all_data <- all_data %>%
+      distinct(Freesufer_Path2, Freesufer_Path3, .keep_all = TRUE)
+    
+    rownames(all_data) <- paste0(all_data$Freesufer_Path2, all_data$Freesufer_Path3)
+    
+    all_data_original <- all_data
+    
+    data1 <- all_data
+    
+    # ============================================================
+    # HC fitting data
+    # ============================================================
+    
+    data1 <- data1[
+      !is.na(data1$tem_feature) &
+        !is.na(data1$Data_baseline) &
+        data1$Diagnosis == "HC" &
+        data1$Age >= 8 &
+        data1$Age <= 85,
+    ]
+    
+    data1$Site_ZZZ <- as.factor(data1$Site_ZZZ)
+    data1$Sex <- as.factor(data1$Sex)
+    data1$Sex <- factor(data1$Sex, levels = c("Female", "Male"))
+    
+    data1 <- data1[order(data1$Age), ]
+    
+    data1[, "feature"] <- data1$tem_feature
+    all_data[, "feature"] <- all_data$tem_feature
+    
+    data1 <- data1[!is.na(data1$tem_feature), ]
+    
+    data1 <- data1[
+      data1$feature > (mean(data1$feature, na.rm = TRUE) - 3 * sd(data1$feature, na.rm = TRUE)) &
+        data1$feature < (mean(data1$feature, na.rm = TRUE) + 3 * sd(data1$feature, na.rm = TRUE)),
+    ]
+    
+    data1 <- data1[data1$feature > 0, ]
+    
+    # ============================================================
+    # Retain ICV in the model fitting data.
+    # ============================================================
+    
+    data1 <- data1[!is.na(data1$ICV), ]
+    
+    data1$Age <- as.numeric(data1$Age)
+    data1$ICV <- as.numeric(data1$ICV)
+    data1$Sex <- factor(data1$Sex, levels = c("Female", "Male"))
+    data1$Site_ZZZ <- as.factor(data1$Site_ZZZ)
+    
+    data1 <- data1[, c("Age", "Sex", "Site_ZZZ", "ICV", "tem_feature", "feature")]
+    
+    ICV_mean <- mean(data1$ICV, na.rm = TRUE)
+    
+    cat(
+      sprintf(
+        "\n[%s] HC fitting data: N = %d, ICV mean = %.3f, sd = %.3f\n",
+        i,
+        nrow(data1),
+        ICV_mean,
+        sd(data1$ICV, na.rm = TRUE)
+      )
+    )
+    
+    data1_backup <- data1
+    
+    data1_child <- data1[data1$Age <= 18, ]
+    data1_adult <- data1[data1$Age > 18 & data1$Age < 70, ]
+    data1_old <- data1[data1$Age >= 70, ]
+    
+    if (nrow(data1_adult) > 0) {
+      data1_adult_sample <- data1_adult %>% sample_frac(0.3)
+    } else {
+      data1_adult_sample <- data1_adult
+    }
+    
+    data1 <- rbind(data1_child, data1_adult_sample, data1_old)
+    
+    # ============================================================
+    # Model structure selection
+    # ============================================================
+    
+    list_par <- data.frame(matrix(0, 3 * 3 * 2 * 2, 4))
+    colnames(list_par) <- c("mu_poly", "sigma_poly", "mu_random", "sigma_random")
+    
+    num <- 0
+    
+    for (i_poly in 1:3) {
+      for (j_poly in 1:3) {
+        for (i_rnd in 0:1) {
+          for (j_rnd in 0:1) {
+            num <- num + 1
+            list_par[num, 1] <- i_poly
+            list_par[num, 2] <- j_poly
+            list_par[num, 3] <- i_rnd
+            list_par[num, 4] <- j_rnd
+          }
+        }
+      }
+    }
+    
+    print("Number of NA values in list_par:")
+    print(colSums(is.na(list_par)))
+    
+    list_par <- na.omit(list_par)
+    
+    con <- gamlss.control()
+    num <- 0
+    
+    results_try <- try({
+      
+      cl <- makeCluster(detectCores() - 1)
+      registerDoParallel(cl)
+      
+      my_data <- foreach(
+        num = 1:nrow(list_par),
+        .combine = rbind,
+        .packages = c("gamlss"),
+        .errorhandling = "remove",
+        .export = c(
+          "data1",
+          "list_par",
+          "fit_model",
+          "build_fp_formula_icv"
+        )
+      ) %dopar% {
+        tryCatch(
+          {
+            fit_model(num)
+          },
+          error = function(e) {
+            return(NULL)
+          }
+        )
+      }
+      
+      stopCluster(cl)
+      
+      if (is.null(my_data) || nrow(my_data) == 0) {
+        stop("All tasks failed. Check fit_model().")
+      }
+      
+      list_fit <- my_data
+      
+      print(list_fit)
+      
+      model_ind <- which.min(list_fit$BIC)
+      
+      sel_mu_poly <- list_fit$mu_poly[model_ind]
+      sel_sigma_poly <- list_fit$sigma_poly[model_ind]
+      i_rnd <- list_fit$mu_random[model_ind]
+      j_rnd <- list_fit$sigma_random[model_ind]
+    })
+    
+    if (inherits(results_try, "try-error")) {
+      sel_mu_poly <- 2
+      sel_sigma_poly <- 2
+      i_rnd <- 1
+      j_rnd <- 1
+      con <- gamlss.control(c.crit = 0.01, n.cyc = 2, autostep = FALSE)
+    }
+    
+    data1 <- data1_backup
+    
+    # Make data1 from the model call available to predict.gamlss.
+    assign("data1", data1, envir = .GlobalEnv)
+    
+    # ============================================================
+    # Final model fitting with ICV fixed effect
+    # m0: preliminary FP model, Sex + ICV
+    # m2: final model, Sex + ICV
+    # m3: final model, ICV only, no Sex
+    # ============================================================
+    
+    m0 <- gamlss(
+      formula = build_fp_formula_icv(
+        poly_degree = sel_mu_poly,
+        include_sex = TRUE,
+        include_random = as.numeric(i_rnd) == 1
+      ),
+      sigma.formula = build_fp_formula_icv(
+        poly_degree = sel_sigma_poly,
+        include_sex = TRUE,
+        include_random = as.numeric(j_rnd) == 1
+      ),
+      control = con,
+      family = GG(
+        mu.link = "log",
+        sigma.link = "log",
+        nu.link = "identity"
+      ),
+      data = data1
+    )
+    
+    m2 <- gamlss(
+      formula = build_bfp_formula_icv(
+        power_vector = m0$mu.coefSmo[[1]]$power,
+        include_sex = TRUE,
+        include_random = as.numeric(i_rnd) == 1
+      ),
+      sigma.formula = build_bfp_formula_icv(
+        power_vector = m0$sigma.coefSmo[[1]]$power,
+        include_sex = TRUE,
+        include_random = as.numeric(j_rnd) == 1
+      ),
+      control = con,
+      family = GG(
+        mu.link = "log",
+        sigma.link = "log",
+        nu.link = "identity"
+      ),
+      data = data1
+    )
+    
+    m3 <- gamlss(
+      formula = build_bfp_formula_icv(
+        power_vector = m0$mu.coefSmo[[1]]$power,
+        include_sex = FALSE,
+        include_random = as.numeric(i_rnd) == 1
+      ),
+      sigma.formula = build_bfp_formula_icv(
+        power_vector = m0$sigma.coefSmo[[1]]$power,
+        include_sex = FALSE,
+        include_random = as.numeric(j_rnd) == 1
+      ),
+      control = con,
+      family = GG(
+        mu.link = "log",
+        sigma.link = "log",
+        nu.link = "identity"
+      ),
+      data = data1
+    )
+    
+    # ============================================================
+    # Part 2: Predictions and plots
+    # ============================================================
+    
+    num_length <- 5000
+    
+    p2 <- get_p2_from_model(
+      model1 = m3,
+      data_fit = data1,
+      num_length = num_length,
+      sex_values = c("Female", "Male"),
+      ICV_value = ICV_mean
+    )
+    
+    p2_all <- get_p2_from_model(
+      model1 = m2,
+      data_fit = data1,
+      num_length = num_length,
+      sex_values = c("Female", "Male"),
+      ICV_value = ICV_mean
+    )
+    
+    Male_p2 <- get_p2_from_model(
+      model1 = m2,
+      data_fit = data1,
+      num_length = num_length,
+      sex_values = c("Male"),
+      ICV_value = ICV_mean
+    )
+    
+    Female_p2 <- get_p2_from_model(
+      model1 = m2,
+      data_fit = data1,
+      num_length = num_length,
+      sex_values = c("Female"),
+      ICV_value = ICV_mean
+    )
+    
+    # ============================================================
+    # Determine the units, y-axis label, and subtitle.
+    # ============================================================
+    
+    subtitle_map <- c(
+      "CSA1" = "C1", "CSA2" = "C2", "CSA3" = "C3", "MUCCA" = "C1-3",
+      "RLD1" = "C1", "RLD2" = "C2", "RLD3" = "C3", "RLD" = "C1-3",
+      "APD1" = "C1", "APD2" = "C2", "APD3" = "C3", "APD" = "C1-3"
+    )
+    
+    sub_title <- ifelse(i %in% names(subtitle_map), subtitle_map[i], i)
+    
+    if (str_detect(i, regex("CSA|MUCCA", ignore_case = TRUE))) {
+      scale1 <- 1
+      ylab1 <- "mm\u00B2"
+      row_label <- "CSA"
+    }
+    
+    if (str_detect(i, regex("^RLD", ignore_case = TRUE))) {
+      scale1 <- 1
+      ylab1 <- "mm"
+      row_label <- "RLD"
+    }
+    
+    if (str_detect(i, regex("^APD", ignore_case = TRUE))) {
+      scale1 <- 1
+      ylab1 <- "mm"
+      row_label <- "APD"
+    }
+    
+    left_col_features <- c("CSA1", "RLD1", "APD1")
+    show_ylab <- i %in% left_col_features
+    
+    setwd(sheet_savepath)
+    
+    # ============================================================
+    # Individual plot: gradient without sex stratification
+    # ============================================================
+    
+    png(
+      filename = paste0(str, "_", i, "_ICV_all_without_sex_stratified_Gradient.png"),
+      width = 1480,
+      height = 740,
+      units = "px",
+      bg = "white",
+      res = 300
+    )
+    
+    p3 <- ggplot() +
+      geom_line(
+        data = p2,
+        aes(x = Age, y = Gradient1 / scale1),
+        color = "#262626",
+        linewidth = 1,
+        linetype = "solid"
+      ) +
+      labs(title = paste0(i, " ", ylab1), x = "", y = "") +
+      theme_bw() +
+      theme(
+        plot.title = element_text(family = "Arial", size = 12, color = "black"),
+        axis.title = element_text(family = "Arial", size = 12, color = "black"),
+        axis.text.x = element_text(family = "Arial", size = 12, color = "black"),
+        axis.text.y = element_text(family = "Arial", size = 10, color = "black")
+      ) +
+      scale_x_continuous(
+        breaks = c(8, 18, 60, 85),
+        labels = c("8 yr", "18 yr", "60 yr", "85 yr")
+      )
+    
+    print(p3)
+    dev.off()
+    
+    # ============================================================
+    # Individual plot: trajectories without sex stratification
+    # ============================================================
+    
+    png(
+      filename = paste0(str, "_", i, "_ICV_all_without_sex_stratified.png"),
+      width = 1480,
+      height = 740,
+      units = "px",
+      bg = "white",
+      res = 300
+    )
+    
+    p3 <- ggplot() +
+      geom_point(
+        data = data1[data1$Sex == "Female", ],
+        aes(x = Age, y = tem_feature / scale1),
+        colour = "#E84935",
+        shape = 16,
+        size = 3,
+        alpha = 0.1
+      ) +
+      geom_point(
+        data = data1[data1$Sex == "Male", ],
+        aes(x = Age, y = tem_feature / scale1),
+        colour = "#4FBBD8",
+        shape = 17,
+        size = 3,
+        alpha = 0.1
+      ) +
+      geom_line(data = p2, aes(x = Age, y = median / scale1), color = "#262626", linewidth = 1) +
+      geom_line(data = p2, aes(x = Age, y = lower99CI / scale1), color = "#262626", linewidth = 1, linetype = "dashed") +
+      geom_line(data = p2, aes(x = Age, y = lower95CI / scale1), color = "#262626", linewidth = 1, linetype = "dotted") +
+      geom_line(data = p2, aes(x = Age, y = upper95CI / scale1), color = "#262626", linewidth = 1, linetype = "dotted") +
+      geom_line(data = p2, aes(x = Age, y = upper99CI / scale1), color = "#262626", linewidth = 1, linetype = "dashed") +
+      labs(title = paste0(i, " ", ylab1), x = "", y = "") +
+      theme_bw() +
+      theme(
+        plot.title = element_text(family = "Arial", size = 12, color = "black"),
+        axis.title = element_text(family = "Arial", size = 12, color = "black"),
+        axis.text.x = element_text(family = "Arial", size = 12, color = "black"),
+        axis.text.y = element_text(family = "Arial", size = 10, color = "black")
+      ) +
+      scale_x_continuous(
+        breaks = c(8, 18, 60, 85),
+        labels = c("8 yr", "18 yr", "60 yr", "85 yr")
+      )
+    
+    print(p3)
+    dev.off()
+    
+    # ============================================================
+    # Individual plot: gradient stratified by sex
+    # ============================================================
+    
+    png(
+      filename = paste0(str, "_", i, "_ICV_all_with_sex_stratified_Gradient.png"),
+      width = 1480,
+      height = 740,
+      units = "px",
+      bg = "white",
+      res = 300
+    )
+    
+    p3 <- ggplot() +
+      geom_line(
+        data = Female_p2,
+        aes(x = Age, y = Gradient1 / scale1),
+        color = "#E84935",
+        linewidth = 1,
+        linetype = "solid"
+      ) +
+      geom_line(
+        data = Male_p2,
+        aes(x = Age, y = Gradient1 / scale1),
+        color = "#4FBBD8",
+        linewidth = 1,
+        linetype = "solid"
+      ) +
+      labs(title = paste0(i, " ", ylab1), x = "", y = "") +
+      theme_bw() +
+      theme(
+        plot.title = element_text(family = "Arial", size = 12, color = "black"),
+        axis.title = element_text(family = "Arial", size = 12, color = "black"),
+        axis.text.x = element_text(family = "Arial", size = 12, color = "black"),
+        axis.text.y = element_text(family = "Arial", size = 10, color = "black")
+      ) +
+      scale_x_continuous(
+        breaks = c(8, 18, 60, 85),
+        labels = c("8 yr", "18 yr", "60 yr", "85 yr")
+      )
+    
+    print(p3)
+    dev.off()
+    
+    # ============================================================
+    # Individual plot: sigma stratified by sex
+    # ============================================================
+    
+    png(
+      filename = paste0(str, "_", i, "_ICV_all_with_sex_stratified_sigma.png"),
+      width = 1480,
+      height = 740,
+      units = "px",
+      bg = "white",
+      res = 300
+    )
+    
+    p3 <- ggplot() +
+      geom_line(
+        data = Female_p2,
+        aes(x = Age, y = sigma),
+        color = "#E84935",
+        linewidth = 1,
+        linetype = "solid"
+      ) +
+      geom_line(
+        data = Male_p2,
+        aes(x = Age, y = sigma),
+        color = "#4FBBD8",
+        linewidth = 1,
+        linetype = "solid"
+      ) +
+      labs(title = paste0(i, " ", ylab1), x = "", y = "") +
+      theme_bw() +
+      theme(
+        plot.title = element_text(family = "Arial", size = 12, color = "black"),
+        axis.title = element_text(family = "Arial", size = 12, color = "black"),
+        axis.text.x = element_text(family = "Arial", size = 12, color = "black"),
+        axis.text.y = element_text(family = "Arial", size = 10, color = "black")
+      ) +
+      scale_x_continuous(
+        breaks = c(8, 18, 60, 85),
+        labels = c("8 yr", "18 yr", "60 yr", "85 yr")
+      )
+    
+    print(p3)
+    dev.off()
+    
+    # ============================================================
+    # Individual plot: trajectories stratified by sex, stored in plot_list
+    # ============================================================
+    
+    png(
+      filename = paste0(str, "_", i, "_ICV_all_with_sex_stratified.png"),
+      width = 1480,
+      height = 740,
+      units = "px",
+      bg = "white",
+      res = 300
+    )
+    
+    p_combined <- ggplot() +
+      geom_point(
+        data = data1[data1$Sex == "Female", ],
+        aes(x = Age, y = tem_feature / scale1),
+        colour = "#E84935",
+        shape = 16,
+        size = 1.5,
+        alpha = 0.08
+      ) +
+      geom_point(
+        data = data1[data1$Sex == "Male", ],
+        aes(x = Age, y = tem_feature / scale1),
+        colour = "#4FBBD8",
+        shape = 17,
+        size = 1.5,
+        alpha = 0.08
+      ) +
+      geom_line(data = Female_p2, aes(x = Age, y = median / scale1), color = "#E84935", linewidth = 0.8) +
+      geom_line(data = Female_p2, aes(x = Age, y = lower95CI / scale1), color = "#E84935", linewidth = 0.6, linetype = "dotted") +
+      geom_line(data = Female_p2, aes(x = Age, y = upper95CI / scale1), color = "#E84935", linewidth = 0.6, linetype = "dotted") +
+      geom_line(data = Male_p2, aes(x = Age, y = median / scale1), color = "#4FBBD8", linewidth = 0.8) +
+      geom_line(data = Male_p2, aes(x = Age, y = lower95CI / scale1), color = "#4FBBD8", linewidth = 0.6, linetype = "dotted") +
+      geom_line(data = Male_p2, aes(x = Age, y = upper95CI / scale1), color = "#4FBBD8", linewidth = 0.6, linetype = "dotted") +
+      labs(
+        title = sub_title,
+        x = "",
+        y = if (show_ylab) paste0(row_label, "\n(", ylab1, ")") else ""
+      ) +
+      theme_bw() +
+      theme(
+        plot.title = element_text(
+          family = "Arial",
+          size = 10,
+          color = "black",
+          hjust = 0.5,
+          face = "bold"
+        ),
+        axis.title.y = element_text(family = "Arial", size = 9, color = "black"),
+        axis.title.x = element_blank(),
+        axis.text.x = element_text(family = "Arial", size = 8, color = "black"),
+        axis.text.y = element_text(family = "Arial", size = 8, color = "black"),
+        panel.grid.minor = element_blank()
+      ) +
+      scale_x_continuous(
+        breaks = c(8, 18, 60, 85),
+        labels = c("8", "18", "60", "85")
+      )
+    
+    print(p_combined)
+    dev.off()
+    
+    plot_list[[i]] <- p_combined
+    
+    # ============================================================
+    # Part 3: Calculate Z scores and quantiles
+    # ============================================================
+    
+    all_data <- all_data[
+      all_data$tem_feature != "" &
+        !is.null(all_data$tem_feature) &
+        !is.na(all_data$tem_feature) &
+        !is.infinite(all_data$tem_feature),
+    ]
+    
+    all_data <- all_data[
+      all_data$Age != "" &
+        !is.null(all_data$Age) &
+        !is.na(all_data$Age) &
+        !is.infinite(all_data$Age),
+    ]
+    
+    all_data <- all_data[
+      all_data$Site_ZZZ != "" &
+        !is.null(all_data$Site_ZZZ) &
+        !is.na(all_data$Site_ZZZ),
+    ]
+    
+    all_data <- all_data[
+      all_data$Sex != "" &
+        !is.null(all_data$Sex) &
+        !is.na(all_data$Sex),
+    ]
+    
+    # Retain ICV in the individual prediction data.
+    all_data <- all_data[!is.na(all_data$ICV), ]
+    
+    all_data1 <- all_data[, c("Age", "Sex", "Site_ZZZ", "ICV", "tem_feature")]
+    
+    all_data1$Age <- as.numeric(all_data1$Age)
+    all_data1$ICV <- as.numeric(all_data1$ICV)
+    all_data1$Sex <- as.factor(all_data1$Sex)
+    all_data1$Site_ZZZ <- as.factor(all_data1$Site_ZZZ)
+    
+    model1 <- m2
+    
+    assign("data1", data1, envir = .GlobalEnv)
+    
+    all_data1 <- fix_unseen_site_levels(
+      newdata = all_data1,
+      model1 = model1
+    )
+    
+    mu <- predict(model1, newdata = all_data1, type = "response", what = "mu")
+    sigma <- predict(model1, newdata = all_data1, type = "response", what = "sigma")
+    nu <- predict(model1, newdata = all_data1, type = "response", what = "nu")
+    
+    if (length(mu) != nrow(all_data1)) {
+      print("Error, Please Check Data!!!")
+    }
+    
+    valid_pred <- is.finite(all_data1$Age) &
+      is.finite(all_data1$tem_feature) &
+      is.finite(mu) &
+      is.finite(sigma) &
+      is.finite(nu) &
+      mu > 0 &
+      sigma > 0 &
+      all_data1$tem_feature > 0
+    
+    Z_score_sum <- rep(NA_real_, nrow(all_data1))
+    Quant_score_sum <- rep(NA_real_, nrow(all_data1))
+    
+    if (sum(valid_pred) >= 5) {
+      
+      Z_score_valid <- zzz_cent(
+        obj = model1,
+        type = c("z-scores"),
+        mu = mu[valid_pred],
+        sigma = sigma[valid_pred],
+        nu = nu[valid_pred],
+        xname = "Age",
+        xvalues = all_data1$Age[valid_pred],
+        yval = all_data1$tem_feature[valid_pred],
+        calibration = FALSE,
+        lpar = 3
+      )
+      
+      Quant_score_valid <- zzz_cent(
+        obj = model1,
+        type = c("z-scores"),
+        mu = mu[valid_pred],
+        sigma = sigma[valid_pred],
+        nu = nu[valid_pred],
+        xname = "Age",
+        xvalues = all_data1$Age[valid_pred],
+        yval = all_data1$tem_feature[valid_pred],
+        calibration = FALSE,
+        lpar = 3,
+        cdf = TRUE
+      )
+      
+      Z_score_sum[valid_pred] <- as.numeric(Z_score_valid)
+      Quant_score_sum[valid_pred] <- as.numeric(Quant_score_valid)
+    }
+    
+    Z_score_sum <- data.frame(Z_score = Z_score_sum)
+    rownames(Z_score_sum) <- rownames(all_data1)
+    
+    Quant_score_sum <- data.frame(Quant_score = Quant_score_sum)
+    rownames(Quant_score_sum) <- rownames(all_data1)
+    
+    Z_data[[i]] <- Z_score_sum
+    Quant_data[[i]] <- Quant_score_sum
+    
+    # ============================================================
+    # Save the RDS file
+    # ============================================================
+    
+    results <- list()
+    
+    results$Female_p2 <- Female_p2
+    results$Male_p2 <- Male_p2
+    results$p2 <- p2
+    results$peakage <- p2$Age[which.max(p2$median)]
+    results$p2_all <- p2_all
+    
+    results$m2 <- m2
+    results$m0 <- m0
+    results$m3 <- m3
+    results$list_fit <- list_fit
+    
+    results$Zscore <- Z_data
+    results$Quant_data <- Quant_data
+    
+    results$data1 <- data1
+    results$all_data <- all_data1
+    results$str <- str
+    results$i <- i
+    results$all_data_original <- all_data_original
+    
+    results$ICV_mean <- ICV_mean
+    results$ICV_fixed_effect <- TRUE
+    results$ICV_note <- "ICV was included as a fixed effect in both mu and sigma formulas."
+    
+    saveRDS(
+      results,
+      file = paste0(str, "_", i, "_ICV_loop_our_model.rds")
+    )
+    
+  } # End of the inner feature loop
+  
+  # ============================================================
+  # Combine the plots in a 3 x 4 layout.
+  # ============================================================
+  
+  row1_features <- c("CSA1", "CSA2", "CSA3", "MUCCA")
+  row2_features <- c("RLD1", "RLD2", "RLD3", "RLD")
+  row3_features <- c("APD1", "APD2", "APD3", "APD")
+  
+  all_features <- c(row1_features, row2_features, row3_features)
+  
+  missing_plots <- setdiff(all_features, names(plot_list))
+  
+  if (length(missing_plots) > 0) {
+    warning(paste("The following feature plots are missing:", paste(missing_plots, collapse = ", ")))
+  }
+  
+  available_row1 <- row1_features[row1_features %in% names(plot_list)]
+  available_row2 <- row2_features[row2_features %in% names(plot_list)]
+  available_row3 <- row3_features[row3_features %in% names(plot_list)]
+  
+  if (length(available_row1) > 0 &&
+      length(available_row2) > 0 &&
+      length(available_row3) > 0) {
+    
+    row1_patch <- wrap_plots(plot_list[available_row1], nrow = 1)
+    row2_patch <- wrap_plots(plot_list[available_row2], nrow = 1)
+    row3_patch <- wrap_plots(plot_list[available_row3], nrow = 1)
+    
+    final_plot <- (row1_patch / row2_patch / row3_patch) +
+      plot_annotation(
+        caption = "Age (years)",
+        theme = theme(
+          plot.caption = element_text(
+            family = "Arial",
+            size = 10,
+            hjust = 0.5,
+            color = "black"
+          )
+        )
+      )
+    
+    setwd(sheet_savepath)
+    
+    png(
+      filename = paste0(str, "_ICV_combined_sex_stratified.png"),
+      width = 3200,
+      height = 2400,
+      units = "px",
+      bg = "white",
+      res = 300
+    )
+    
+    print(final_plot)
+    dev.off()
+    
+    message("Combined figure saved: ", paste0(str, "_ICV_combined_sex_stratified.png"))
+  }
+  
+} # End of the outer worksheet loop
+
+cat("\nAnalysis finished. ICV-fixed-effect models saved successfully.\n")
+ 
