@@ -1,1 +1,2060 @@
 
+# ============================================================
+# Diagnostic classification using upper cervical spinal cord deviations
+# Baseline model vs spinal cord model vs combined model
+#
+# Baseline model:
+#   Age + Sex forced in
+#   Global brain metrics selected by elastic net
+#
+# Spinal cord model:
+#   Upper cervical spinal cord metrics only
+#   Spinal cord metrics selected by elastic net
+#
+# Combined model:
+#   Age + Sex forced in
+#   Global brain metrics + spinal cord metrics selected by elastic net
+#
+# Validation:
+#   Nested cross-validation
+#   Outer 10-fold CV: out-of-fold prediction and model evaluation
+#   Inner 10-fold CV: lambda optimization
+#
+# Outputs:
+#   1. Excel workbook containing all results
+#   2. CSV files for downstream plotting
+#   3. ROC curves by task
+#   4. Reference-style AUC + Delta-AUC summary figure
+# ============================================================
+
+rm(list = ls())
+
+# ============================================================
+# 0. Load packages
+# ============================================================
+
+required_packages <- c(
+  "openxlsx",
+  "readxl",
+  "dplyr",
+  "tidyr",
+  "glmnet",
+  "pROC",
+  "writexl",
+  "ggplot2",
+  "patchwork",
+  "scales"
+)
+
+for (pkg in required_packages) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg)
+  }
+}
+
+library(openxlsx)
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(glmnet)
+library(pROC)
+library(writexl)
+library(ggplot2)
+library(patchwork)
+library(scales)
+
+# ============================================================
+# 1. Analysis settings
+# ============================================================
+
+analysis_settings <- list(
+  seed = 20260429,
+  outer_k = 10,
+  inner_k = 10,
+  elastic_net_alpha = 0.5,
+  elastic_net_lambda_choice = "lambda.1se",
+  inner_type_measure = "auc",
+  n_boot_delta_auc = 200,
+  min_total_n = 20,
+  min_class_n = 5,
+  
+  # FALSE = spinal cord model includes spinal cord metrics only.
+  # TRUE  = spinal cord model also forces Age and Sex in.
+  force_age_sex_in_spinal_model = FALSE
+)
+
+set.seed(analysis_settings$seed)
+
+# ============================================================
+# 2. Path settings
+# ============================================================
+
+in_dir <- file.path("data")
+in_file <- file.path(in_dir, "matched_result_all_three.xlsx")
+
+out_dir <- file.path("results", "disease_classification")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+out_xlsx <- file.path(
+  out_dir,
+  "Diagnostic_classification_global_brain_spinal_elastic_net_results.xlsx"
+)
+
+# ============================================================
+# 3. Variable settings
+# ============================================================
+
+diagnosis_var <- "Diagnosis"
+age_var <- "Age"
+sex_var <- "Sex"
+
+# ----------------------------
+# Global brain deviation metrics
+# ----------------------------
+
+global_metric_vars <- c(
+  "Brain.Stem_Zscore",
+  "cerebellum_total_Zscore",
+  "EstimatedTotalIntraCranialVol_Zscore",
+  "GMV_Zscore",
+  "mean_thickness_Zscore",
+  "sGMV_Zscore",
+  "total_surface_area_Zscore",
+  "Ventricles_Zscore",
+  "WMV_Zscore"
+)
+
+# ----------------------------
+# Upper cervical spinal cord deviation metrics
+# ----------------------------
+
+spinal_metric_vars <- c(
+  "APD1_Zscore",
+  "APD2_Zscore",
+  "APD3_Zscore",
+  "APD_Zscore",
+  "CSA1_Zscore",
+  "CSA2_Zscore",
+  "CSA3_Zscore",
+  "MUCCA_Zscore",
+  "RLD1_Zscore",
+  "RLD2_Zscore",
+  "RLD3_Zscore",
+  "RLD_Zscore"
+)
+
+# ----------------------------
+# Diagnosis labels
+# Please adjust these if your Diagnosis column uses different labels.
+# ----------------------------
+
+hc_values <- c(
+  "HC",
+  "HCs",
+  "HealthyControl",
+  "Healthy_Control",
+  "Control",
+  "Controls"
+)
+
+disease_groups <- list(
+  AD = c("AD"),
+  MCI = c("MCI"),
+  PD = c("PD"),
+  CSVD = c("SVD"),
+  MS = c("MS"),
+  NMOSD = c("AQP4Pos_NMOSD", "NMOSD"),
+  MOGAD = c("MOGAD")
+)
+
+# Disease-vs-HC tasks to run
+disease_vs_hc_groups <- c(
+  "AD",
+  # "MCI",
+  "PD",
+  "CSVD",
+  "MS",
+  "NMOSD",
+  "MOGAD"
+)
+
+# Pairwise disease classifications
+# The first disease is coded as 1 and the second as 0.
+pairwise_tasks <- list(
+  list(Positive = "NMOSD", Negative = "MOGAD"),
+  list(Positive = "MS", Negative = "MOGAD"),
+  list(Positive = "MS", Negative = "NMOSD"),
+  list(Positive = "MCI", Negative = "AD")
+)
+
+# ============================================================
+# 4. Utility functions
+# ============================================================
+
+bt <- function(x) {
+  x <- as.character(x)
+  x <- trimws(x)
+  x <- gsub("`", "", x)
+  paste0("`", x, "`")
+}
+
+safe_filename <- function(x) {
+  x <- gsub("[^A-Za-z0-9_]+", "_", x)
+  x <- gsub("_+", "_", x)
+  x <- gsub("^_|_$", "", x)
+  x
+}
+
+collapse_vars <- function(x) {
+  x <- unique(trimws(as.character(x)))
+  x <- x[!is.na(x) & x != ""]
+  if (length(x) == 0) return("None selected")
+  paste(x, collapse = "; ")
+}
+
+make_stratified_folds <- function(y, k) {
+  y <- as.numeric(y)
+  fold_id <- rep(NA_integer_, length(y))
+  
+  for (class_value in sort(unique(y))) {
+    idx <- which(y == class_value)
+    idx <- sample(idx, length(idx), replace = FALSE)
+    fold_assign <- rep(seq_len(k), length.out = length(idx))
+    fold_assign <- sample(fold_assign, length(fold_assign), replace = FALSE)
+    fold_id[idx] <- fold_assign
+  }
+  
+  fold_id
+}
+
+format_p <- function(p) {
+  if (is.na(p)) {
+    "NA"
+  } else if (p < 0.001) {
+    "<0.001"
+  } else {
+    sprintf("%.3f", p)
+  }
+}
+
+check_required_vars <- function(data, required_vars) {
+  missing_vars <- setdiff(required_vars, names(data))
+  if (length(missing_vars) > 0) {
+    stop(
+      paste0(
+        "The following variables are missing from the input file:\n",
+        paste(missing_vars, collapse = ", ")
+      )
+    )
+  }
+}
+
+make_selected_feature_rows <- function(task_id, fold_i, model_name, features) {
+  features <- unique(trimws(as.character(features)))
+  features <- features[!is.na(features) & features != ""]
+  
+  if (length(features) == 0) {
+    return(
+      data.frame(
+        Task_ID = task_id,
+        Fold_ID = fold_i,
+        Model = model_name,
+        Selected_feature = NA_character_,
+        stringsAsFactors = FALSE
+      )
+    )
+  }
+  
+  data.frame(
+    Task_ID = rep(task_id, length(features)),
+    Fold_ID = rep(fold_i, length(features)),
+    Model = rep(model_name, length(features)),
+    Selected_feature = features,
+    stringsAsFactors = FALSE
+  )
+}
+
+safe_roc_metrics <- function(y, prob) {
+  out <- data.frame(
+    AUC = NA_real_,
+    AUC_95CI_lower = NA_real_,
+    AUC_95CI_upper = NA_real_,
+    AUC_error = NA_character_,
+    stringsAsFactors = FALSE
+  )
+  
+  tmp <- data.frame(
+    y = as.numeric(y),
+    prob = as.numeric(prob)
+  ) %>%
+    filter(!is.na(y), !is.na(prob), y %in% c(0, 1))
+  
+  if (nrow(tmp) < 5) {
+    out$AUC_error <- "Too few observations"
+    return(out)
+  }
+  
+  if (length(unique(tmp$y)) < 2) {
+    out$AUC_error <- "Only one outcome class"
+    return(out)
+  }
+  
+  roc_obj <- tryCatch(
+    pROC::roc(
+      response = tmp$y,
+      predictor = tmp$prob,
+      levels = c(0, 1),
+      direction = "<",
+      quiet = TRUE
+    ),
+    error = function(e) e
+  )
+  
+  if (inherits(roc_obj, "error")) {
+    out$AUC_error <- conditionMessage(roc_obj)
+    return(out)
+  }
+  
+  out$AUC <- as.numeric(pROC::auc(roc_obj))
+  
+  ci_obj <- tryCatch(
+    pROC::ci.auc(roc_obj, method = "delong"),
+    error = function(e) e
+  )
+  
+  if (!inherits(ci_obj, "error")) {
+    out$AUC_95CI_lower <- as.numeric(ci_obj[1])
+    out$AUC_95CI_upper <- as.numeric(ci_obj[3])
+  }
+  
+  out
+}
+
+safe_delong_test <- function(y, prob_combined, prob_baseline) {
+  out <- data.frame(
+    DeLong_p = NA_real_,
+    DeLong_error = NA_character_,
+    stringsAsFactors = FALSE
+  )
+  
+  tmp <- data.frame(
+    y = as.numeric(y),
+    prob_combined = as.numeric(prob_combined),
+    prob_baseline = as.numeric(prob_baseline)
+  ) %>%
+    filter(
+      !is.na(y),
+      !is.na(prob_combined),
+      !is.na(prob_baseline),
+      y %in% c(0, 1)
+    )
+  
+  if (nrow(tmp) < 5 || length(unique(tmp$y)) < 2) {
+    out$DeLong_error <- "Too few observations or only one outcome class"
+    return(out)
+  }
+  
+  roc_combined <- tryCatch(
+    pROC::roc(
+      response = tmp$y,
+      predictor = tmp$prob_combined,
+      levels = c(0, 1),
+      direction = "<",
+      quiet = TRUE
+    ),
+    error = function(e) e
+  )
+  
+  roc_baseline <- tryCatch(
+    pROC::roc(
+      response = tmp$y,
+      predictor = tmp$prob_baseline,
+      levels = c(0, 1),
+      direction = "<",
+      quiet = TRUE
+    ),
+    error = function(e) e
+  )
+  
+  if (inherits(roc_combined, "error") || inherits(roc_baseline, "error")) {
+    out$DeLong_error <- "ROC construction failed"
+    return(out)
+  }
+  
+  delong_obj <- tryCatch(
+    pROC::roc.test(
+      roc_combined,
+      roc_baseline,
+      paired = TRUE,
+      method = "delong"
+    ),
+    error = function(e) e
+  )
+  
+  if (inherits(delong_obj, "error")) {
+    out$DeLong_error <- conditionMessage(delong_obj)
+    return(out)
+  }
+  
+  out$DeLong_p <- as.numeric(delong_obj$p.value)
+  out
+}
+
+bootstrap_delta_auc <- function(y, prob_combined, prob_baseline, n_boot = 200, seed = 1) {
+  set.seed(seed)
+  
+  tmp <- data.frame(
+    y = as.numeric(y),
+    prob_combined = as.numeric(prob_combined),
+    prob_baseline = as.numeric(prob_baseline)
+  ) %>%
+    filter(
+      !is.na(y),
+      !is.na(prob_combined),
+      !is.na(prob_baseline),
+      y %in% c(0, 1)
+    )
+  
+  out <- data.frame(
+    Delta_AUC_boot_95CI_lower = NA_real_,
+    Delta_AUC_boot_95CI_upper = NA_real_,
+    N_boot_success = 0L,
+    stringsAsFactors = FALSE
+  )
+  
+  if (nrow(tmp) < 5 || length(unique(tmp$y)) < 2) {
+    return(out)
+  }
+  
+  boot_values <- rep(NA_real_, n_boot)
+  
+  for (b in seq_len(n_boot)) {
+    idx <- sample(seq_len(nrow(tmp)), size = nrow(tmp), replace = TRUE)
+    boot_dat <- tmp[idx, , drop = FALSE]
+    
+    if (length(unique(boot_dat$y)) < 2) {
+      next
+    }
+    
+    roc_combined <- tryCatch(
+      pROC::roc(
+        response = boot_dat$y,
+        predictor = boot_dat$prob_combined,
+        levels = c(0, 1),
+        direction = "<",
+        quiet = TRUE
+      ),
+      error = function(e) NULL
+    )
+    
+    roc_baseline <- tryCatch(
+      pROC::roc(
+        response = boot_dat$y,
+        predictor = boot_dat$prob_baseline,
+        levels = c(0, 1),
+        direction = "<",
+        quiet = TRUE
+      ),
+      error = function(e) NULL
+    )
+    
+    if (!is.null(roc_combined) && !is.null(roc_baseline)) {
+      boot_values[b] <- as.numeric(pROC::auc(roc_combined)) -
+        as.numeric(pROC::auc(roc_baseline))
+    }
+  }
+  
+  boot_values <- boot_values[!is.na(boot_values)]
+  out$N_boot_success <- length(boot_values)
+  
+  if (length(boot_values) >= 20) {
+    out$Delta_AUC_boot_95CI_lower <- as.numeric(quantile(boot_values, 0.025, na.rm = TRUE))
+    out$Delta_AUC_boot_95CI_upper <- as.numeric(quantile(boot_values, 0.975, na.rm = TRUE))
+  }
+  
+  out
+}
+
+fit_elastic_net_logistic <- function(train_data,
+                                     valid_data,
+                                     outcome_var,
+                                     forced_vars,
+                                     penalized_vars,
+                                     model_name,
+                                     alpha,
+                                     inner_k,
+                                     lambda_choice,
+                                     type_measure) {
+  out <- list(
+    success = FALSE,
+    error = NA_character_,
+    warning = NA_character_,
+    lambda = NA_real_,
+    selected_penalized_features = character(0),
+    coefficient_table = data.frame(),
+    prob_valid = rep(NA_real_, nrow(valid_data))
+  )
+  
+  forced_vars <- unique(forced_vars)
+  forced_vars <- forced_vars[!is.na(forced_vars) & forced_vars != ""]
+  
+  penalized_vars <- unique(penalized_vars)
+  penalized_vars <- penalized_vars[!is.na(penalized_vars) & penalized_vars != ""]
+  
+  all_vars <- unique(c(forced_vars, penalized_vars))
+  
+  if (length(all_vars) == 0) {
+    out$error <- paste0(model_name, ": no predictors supplied")
+    return(out)
+  }
+  
+  formula_text <- paste0(
+    "~ ",
+    paste(vapply(all_vars, bt, character(1)), collapse = " + "),
+    " - 1"
+  )
+  formula_obj <- as.formula(formula_text)
+  
+  x_train <- tryCatch(
+    model.matrix(formula_obj, data = train_data),
+    error = function(e) e
+  )
+  
+  x_valid <- tryCatch(
+    model.matrix(formula_obj, data = valid_data),
+    error = function(e) e
+  )
+  
+  if (inherits(x_train, "error")) {
+    out$error <- paste0(model_name, ": model.matrix failed in training data: ", conditionMessage(x_train))
+    return(out)
+  }
+  
+  if (inherits(x_valid, "error")) {
+    out$error <- paste0(model_name, ": model.matrix failed in validation data: ", conditionMessage(x_valid))
+    return(out)
+  }
+  
+  x_train <- as.matrix(x_train)
+  x_valid <- as.matrix(x_valid)
+  
+  train_cols <- colnames(x_train)
+  valid_cols <- colnames(x_valid)
+  
+  missing_in_valid <- setdiff(train_cols, valid_cols)
+  if (length(missing_in_valid) > 0) {
+    add_mat <- matrix(0, nrow = nrow(x_valid), ncol = length(missing_in_valid))
+    colnames(add_mat) <- missing_in_valid
+    x_valid <- cbind(x_valid, add_mat)
+  }
+  
+  x_valid <- x_valid[, train_cols, drop = FALSE]
+  
+  forced_col <- rep(FALSE, length(train_cols))
+  names(forced_col) <- train_cols
+  
+  for (fv in forced_vars) {
+    forced_col <- forced_col | train_cols == fv | startsWith(train_cols, paste0(fv))
+  }
+  
+  penalty_factor <- ifelse(forced_col, 0, 1)
+  
+  x_sd <- apply(x_train, 2, sd, na.rm = TRUE)
+  keep_cols <- is.finite(x_sd) & x_sd > 0
+  
+  if (sum(keep_cols) == 0) {
+    out$error <- paste0(model_name, ": all predictors have zero variance in training data")
+    return(out)
+  }
+  
+  x_train <- x_train[, keep_cols, drop = FALSE]
+  x_valid <- x_valid[, keep_cols, drop = FALSE]
+  penalty_factor <- penalty_factor[keep_cols]
+  forced_col <- forced_col[keep_cols]
+  
+  storage.mode(x_train) <- "double"
+  storage.mode(x_valid) <- "double"
+  
+  y_train <- as.numeric(train_data[[outcome_var]])
+  
+  if (length(unique(y_train)) < 2) {
+    out$error <- paste0(model_name, ": training data contain only one outcome class")
+    return(out)
+  }
+  
+  class_counts <- table(y_train)
+  inner_k_use <- min(inner_k, min(class_counts))
+  
+  if (inner_k_use < 3) {
+    out$error <- paste0(model_name, ": too few samples per class for inner CV")
+    return(out)
+  }
+  
+  inner_foldid <- make_stratified_folds(y_train, inner_k_use)
+  
+  warn_msg <- NULL
+  
+  cv_fit <- tryCatch(
+    withCallingHandlers(
+      glmnet::cv.glmnet(
+        x = x_train,
+        y = y_train,
+        family = "binomial",
+        alpha = alpha,
+        foldid = inner_foldid,
+        penalty.factor = penalty_factor,
+        standardize = TRUE,
+        type.measure = type_measure
+      ),
+      warning = function(w) {
+        warn_msg <<- c(warn_msg, conditionMessage(w))
+        invokeRestart("muffleWarning")
+      }
+    ),
+    error = function(e) e
+  )
+  
+  if (inherits(cv_fit, "error")) {
+    out$error <- paste0(model_name, ": cv.glmnet failed: ", conditionMessage(cv_fit))
+    return(out)
+  }
+  
+  if (lambda_choice %in% names(cv_fit)) {
+    lambda_use <- as.numeric(cv_fit[[lambda_choice]])
+  } else {
+    lambda_use <- as.numeric(cv_fit$lambda.1se)
+  }
+  
+  prob_valid <- tryCatch(
+    as.numeric(predict(cv_fit, newx = x_valid, s = lambda_use, type = "response")),
+    error = function(e) e
+  )
+  
+  if (inherits(prob_valid, "error")) {
+    out$error <- paste0(model_name, ": prediction failed: ", conditionMessage(prob_valid))
+    return(out)
+  }
+  
+  coef_mat <- tryCatch(
+    as.matrix(coef(cv_fit, s = lambda_use)),
+    error = function(e) e
+  )
+  
+  if (!inherits(coef_mat, "error")) {
+    coef_df <- data.frame(
+      Feature = rownames(coef_mat),
+      Coefficient = as.numeric(coef_mat[, 1]),
+      stringsAsFactors = FALSE
+    ) %>%
+      filter(Feature != "(Intercept)") %>%
+      mutate(
+        Nonzero = Coefficient != 0,
+        Forced = Feature %in% names(forced_col)[forced_col]
+      ) %>%
+      arrange(desc(abs(Coefficient)))
+    
+    selected_penalized <- coef_df %>%
+      filter(Nonzero, !Forced) %>%
+      pull(Feature)
+    
+    out$coefficient_table <- coef_df
+    out$selected_penalized_features <- selected_penalized
+  }
+  
+  out$success <- TRUE
+  out$warning <- ifelse(
+    length(warn_msg) == 0,
+    NA_character_,
+    paste(unique(warn_msg), collapse = " | ")
+  )
+  out$lambda <- lambda_use
+  out$prob_valid <- prob_valid
+  
+  out
+}
+
+# ============================================================
+# 5. Read data
+# ============================================================
+
+cat("\nReading input file:\n")
+cat(in_file, "\n")
+
+if (!file.exists(in_file)) {
+  stop(paste0("Input file not found:\n", in_file))
+}
+
+tmp_xlsx <- file.path(tempdir(), "matched_result_temp.xlsx")
+file.copy(in_file, tmp_xlsx, overwrite = TRUE)
+
+data_all <- tryCatch(
+  {
+    openxlsx::read.xlsx(tmp_xlsx)
+  },
+  error = function(e1) {
+    cat("\nopenxlsx::read.xlsx failed; trying readxl::read_excel.\n")
+    as.data.frame(readxl::read_excel(tmp_xlsx, sheet = 1))
+  }
+)
+
+names(data_all) <- trimws(names(data_all))
+names(data_all) <- make.unique(names(data_all), sep = "_dup")
+
+if (!(diagnosis_var %in% names(data_all))) {
+  stop(paste0("Diagnosis column not found: ", diagnosis_var))
+}
+
+data_all[[diagnosis_var]] <- trimws(as.character(data_all[[diagnosis_var]]))
+
+cat("\nDiagnosis distribution:\n")
+print(table(data_all[[diagnosis_var]], useNA = "ifany"))
+
+cat("\nDiagnosis labels containing MOG:\n")
+print(unique(data_all[[diagnosis_var]][grepl("MOG", data_all[[diagnosis_var]], ignore.case = TRUE)]))
+
+hc_values_present <- intersect(hc_values, unique(data_all[[diagnosis_var]]))
+
+if (length(hc_values_present) == 0) {
+  stop(
+    paste0(
+      "No HC label found in Diagnosis. Please edit hc_values.\n",
+      "Current hc_values = ",
+      paste(hc_values, collapse = ", ")
+    )
+  )
+}
+
+hc_values <- hc_values_present
+
+required_vars <- unique(c(
+  diagnosis_var,
+  age_var,
+  sex_var,
+  global_metric_vars,
+  spinal_metric_vars
+))
+
+check_required_vars(data_all, required_vars)
+
+numeric_vars <- unique(c(age_var, global_metric_vars, spinal_metric_vars))
+
+for (v in numeric_vars) {
+  data_all[[v]] <- suppressWarnings(as.numeric(data_all[[v]]))
+}
+
+data_all[[sex_var]] <- as.factor(data_all[[sex_var]])
+
+# ============================================================
+# 6. Build classification task list
+# ============================================================
+
+classification_tasks <- list()
+
+for (disease_name in disease_vs_hc_groups) {
+  if (!(disease_name %in% names(disease_groups))) next
+  
+  classification_tasks[[length(classification_tasks) + 1]] <- list(
+    Task_ID = paste0(disease_name, "_vs_HC"),
+    Task_label = paste0(disease_name, " versus HCs"),
+    Task_type = "Disease_vs_HC",
+    Positive_label = disease_name,
+    Positive_values = disease_groups[[disease_name]],
+    Negative_label = "HC",
+    Negative_values = hc_values
+  )
+}
+
+for (pt in pairwise_tasks) {
+  positive_name <- pt$Positive
+  negative_name <- pt$Negative
+  
+  if (!(positive_name %in% names(disease_groups))) next
+  if (!(negative_name %in% names(disease_groups))) next
+  
+  classification_tasks[[length(classification_tasks) + 1]] <- list(
+    Task_ID = paste0(positive_name, "_vs_", negative_name),
+    Task_label = paste0(positive_name, " versus ", negative_name),
+    Task_type = "Pairwise_disease",
+    Positive_label = positive_name,
+    Positive_values = disease_groups[[positive_name]],
+    Negative_label = negative_name,
+    Negative_values = disease_groups[[negative_name]]
+  )
+}
+
+cat("\nClassification tasks:\n")
+print(vapply(classification_tasks, function(x) x$Task_ID, character(1)))
+
+# ============================================================
+# 7. Run one classification task
+# ============================================================
+
+run_one_classification_task <- function(task) {
+  
+  task_id <- task$Task_ID
+  task_label <- task$Task_label
+  
+  cat("\n============================================================\n")
+  cat("Running task: ", task_id, "\n", sep = "")
+  cat("Positive class: ", task$Positive_label, "\n", sep = "")
+  cat("Negative class: ", task$Negative_label, "\n", sep = "")
+  cat("============================================================\n")
+  
+  task_data <- data_all %>%
+    filter(.data[[diagnosis_var]] %in% c(task$Positive_values, task$Negative_values)) %>%
+    mutate(
+      Outcome = ifelse(.data[[diagnosis_var]] %in% task$Positive_values, 1, 0)
+    )
+  
+  vars_for_complete_case <- unique(c(
+    diagnosis_var,
+    "Outcome",
+    age_var,
+    sex_var,
+    global_metric_vars,
+    spinal_metric_vars
+  ))
+  
+  task_data <- task_data[, vars_for_complete_case, drop = FALSE]
+  task_data[[sex_var]] <- as.factor(task_data[[sex_var]])
+  
+  task_data <- task_data %>%
+    filter(complete.cases(.)) %>%
+    mutate(OOF_subject_id = row_number())
+  
+  n_total <- nrow(task_data)
+  n_positive <- sum(task_data$Outcome == 1)
+  n_negative <- sum(task_data$Outcome == 0)
+  
+  cat("Complete-case N: ", n_total, "\n", sep = "")
+  cat("Positive N: ", n_positive, "\n", sep = "")
+  cat("Negative N: ", n_negative, "\n", sep = "")
+  
+  status_row <- data.frame(
+    Task_ID = task_id,
+    Task_label = task_label,
+    Task_type = task$Task_type,
+    Positive_label = task$Positive_label,
+    Negative_label = task$Negative_label,
+    N_total = n_total,
+    N_positive = n_positive,
+    N_negative = n_negative,
+    Status = "Success",
+    stringsAsFactors = FALSE
+  )
+  
+  if (n_total < analysis_settings$min_total_n ||
+      n_positive < max(analysis_settings$min_class_n, analysis_settings$outer_k) ||
+      n_negative < max(analysis_settings$min_class_n, analysis_settings$outer_k)) {
+    
+    status_row$Status <- "Skipped: insufficient total or class-specific sample size"
+    
+    return(list(
+      summary = data.frame(),
+      oof_predictions = data.frame(),
+      selected_features = data.frame(),
+      fold_results = data.frame(),
+      status = status_row
+    ))
+  }
+  
+  outer_fold_id <- make_stratified_folds(task_data$Outcome, analysis_settings$outer_k)
+  
+  oof_predictions <- data.frame()
+  selected_features_all <- data.frame()
+  fold_results <- data.frame()
+  
+  for (fold_i in seq_len(analysis_settings$outer_k)) {
+    
+    train_data <- task_data[outer_fold_id != fold_i, , drop = FALSE]
+    valid_data <- task_data[outer_fold_id == fold_i, , drop = FALSE]
+    
+    if (length(unique(train_data$Outcome)) < 2 || length(unique(valid_data$Outcome)) < 2) {
+      fold_results <- bind_rows(
+        fold_results,
+        data.frame(
+          Task_ID = task_id,
+          Fold_ID = fold_i,
+          Status = "Skipped: only one class in train or validation fold",
+          stringsAsFactors = FALSE
+        )
+      )
+      next
+    }
+    
+    baseline_fit <- fit_elastic_net_logistic(
+      train_data = train_data,
+      valid_data = valid_data,
+      outcome_var = "Outcome",
+      forced_vars = c(age_var, sex_var),
+      penalized_vars = global_metric_vars,
+      model_name = "Baseline model",
+      alpha = analysis_settings$elastic_net_alpha,
+      inner_k = analysis_settings$inner_k,
+      lambda_choice = analysis_settings$elastic_net_lambda_choice,
+      type_measure = analysis_settings$inner_type_measure
+    )
+    
+    spinal_forced_vars <- if (isTRUE(analysis_settings$force_age_sex_in_spinal_model)) {
+      c(age_var, sex_var)
+    } else {
+      character(0)
+    }
+    
+    spinal_fit <- fit_elastic_net_logistic(
+      train_data = train_data,
+      valid_data = valid_data,
+      outcome_var = "Outcome",
+      forced_vars = spinal_forced_vars,
+      penalized_vars = spinal_metric_vars,
+      model_name = "Spinal cord model",
+      alpha = analysis_settings$elastic_net_alpha,
+      inner_k = analysis_settings$inner_k,
+      lambda_choice = analysis_settings$elastic_net_lambda_choice,
+      type_measure = analysis_settings$inner_type_measure
+    )
+    
+    combined_fit <- fit_elastic_net_logistic(
+      train_data = train_data,
+      valid_data = valid_data,
+      outcome_var = "Outcome",
+      forced_vars = c(age_var, sex_var),
+      penalized_vars = c(global_metric_vars, spinal_metric_vars),
+      model_name = "Combined model",
+      alpha = analysis_settings$elastic_net_alpha,
+      inner_k = analysis_settings$inner_k,
+      lambda_choice = analysis_settings$elastic_net_lambda_choice,
+      type_measure = analysis_settings$inner_type_measure
+    )
+    
+    fold_status <- data.frame(
+      Task_ID = task_id,
+      Fold_ID = fold_i,
+      N_train = nrow(train_data),
+      N_valid = nrow(valid_data),
+      Train_positive = sum(train_data$Outcome == 1),
+      Train_negative = sum(train_data$Outcome == 0),
+      Valid_positive = sum(valid_data$Outcome == 1),
+      Valid_negative = sum(valid_data$Outcome == 0),
+      Baseline_success = baseline_fit$success,
+      Spinal_success = spinal_fit$success,
+      Combined_success = combined_fit$success,
+      Baseline_error = baseline_fit$error,
+      Spinal_error = spinal_fit$error,
+      Combined_error = combined_fit$error,
+      Baseline_lambda = baseline_fit$lambda,
+      Spinal_lambda = spinal_fit$lambda,
+      Combined_lambda = combined_fit$lambda,
+      Baseline_selected_features = collapse_vars(baseline_fit$selected_penalized_features),
+      Spinal_selected_features = collapse_vars(spinal_fit$selected_penalized_features),
+      Combined_selected_features = collapse_vars(combined_fit$selected_penalized_features),
+      Status = "Success",
+      stringsAsFactors = FALSE
+    )
+    
+    if (!baseline_fit$success || !spinal_fit$success || !combined_fit$success) {
+      fold_status$Status <- "Skipped: at least one model failed"
+      fold_results <- bind_rows(fold_results, fold_status)
+      next
+    }
+    
+    one_oof <- data.frame(
+      Task_ID = task_id,
+      Task_label = task_label,
+      Task_type = task$Task_type,
+      Fold_ID = fold_i,
+      OOF_subject_id = valid_data$OOF_subject_id,
+      Diagnosis = valid_data[[diagnosis_var]],
+      Outcome = valid_data$Outcome,
+      Prob_baseline = baseline_fit$prob_valid,
+      Prob_spinal = spinal_fit$prob_valid,
+      Prob_combined = combined_fit$prob_valid,
+      stringsAsFactors = FALSE
+    )
+    
+    oof_predictions <- bind_rows(oof_predictions, one_oof)
+    fold_results <- bind_rows(fold_results, fold_status)
+    
+    selected_features_all <- bind_rows(
+      selected_features_all,
+      make_selected_feature_rows(
+        task_id = task_id,
+        fold_i = fold_i,
+        model_name = "Baseline model",
+        features = baseline_fit$selected_penalized_features
+      ),
+      make_selected_feature_rows(
+        task_id = task_id,
+        fold_i = fold_i,
+        model_name = "Spinal cord model",
+        features = spinal_fit$selected_penalized_features
+      ),
+      make_selected_feature_rows(
+        task_id = task_id,
+        fold_i = fold_i,
+        model_name = "Combined model",
+        features = combined_fit$selected_penalized_features
+      )
+    )
+  }
+  
+  if (nrow(oof_predictions) == 0) {
+    status_row$Status <- "Task failed: no successful outer folds"
+    
+    return(list(
+      summary = data.frame(),
+      oof_predictions = oof_predictions,
+      selected_features = selected_features_all,
+      fold_results = fold_results,
+      status = status_row
+    ))
+  }
+  
+  auc_baseline <- safe_roc_metrics(oof_predictions$Outcome, oof_predictions$Prob_baseline)
+  auc_spinal <- safe_roc_metrics(oof_predictions$Outcome, oof_predictions$Prob_spinal)
+  auc_combined <- safe_roc_metrics(oof_predictions$Outcome, oof_predictions$Prob_combined)
+  
+  delta_auc <- auc_combined$AUC - auc_baseline$AUC
+  
+  delong_res <- safe_delong_test(
+    y = oof_predictions$Outcome,
+    prob_combined = oof_predictions$Prob_combined,
+    prob_baseline = oof_predictions$Prob_baseline
+  )
+  
+  boot_res <- bootstrap_delta_auc(
+    y = oof_predictions$Outcome,
+    prob_combined = oof_predictions$Prob_combined,
+    prob_baseline = oof_predictions$Prob_baseline,
+    n_boot = analysis_settings$n_boot_delta_auc,
+    seed = analysis_settings$seed + as.integer(abs(sum(utf8ToInt(task_id))))
+  )
+  
+  summary_row <- data.frame(
+    Task_ID = task_id,
+    Task_label = task_label,
+    Task_type = task$Task_type,
+    Positive_label = task$Positive_label,
+    Negative_label = task$Negative_label,
+    N_total = n_total,
+    N_positive = n_positive,
+    N_negative = n_negative,
+    N_oof = nrow(oof_predictions),
+    N_successful_outer_folds = length(unique(oof_predictions$Fold_ID)),
+    
+    AUC_baseline = auc_baseline$AUC,
+    AUC_baseline_95CI_lower = auc_baseline$AUC_95CI_lower,
+    AUC_baseline_95CI_upper = auc_baseline$AUC_95CI_upper,
+    
+    AUC_spinal = auc_spinal$AUC,
+    AUC_spinal_95CI_lower = auc_spinal$AUC_95CI_lower,
+    AUC_spinal_95CI_upper = auc_spinal$AUC_95CI_upper,
+    
+    AUC_combined = auc_combined$AUC,
+    AUC_combined_95CI_lower = auc_combined$AUC_95CI_lower,
+    AUC_combined_95CI_upper = auc_combined$AUC_95CI_upper,
+    
+    Delta_AUC_combined_minus_baseline = delta_auc,
+    Delta_AUC_boot_95CI_lower = boot_res$Delta_AUC_boot_95CI_lower,
+    Delta_AUC_boot_95CI_upper = boot_res$Delta_AUC_boot_95CI_upper,
+    N_boot_success = boot_res$N_boot_success,
+    
+    DeLong_p_combined_vs_baseline = delong_res$DeLong_p,
+    DeLong_error = delong_res$DeLong_error,
+    
+    AUC_error_baseline = auc_baseline$AUC_error,
+    AUC_error_spinal = auc_spinal$AUC_error,
+    AUC_error_combined = auc_combined$AUC_error,
+    
+    stringsAsFactors = FALSE
+  )
+  
+  list(
+    summary = summary_row,
+    oof_predictions = oof_predictions,
+    selected_features = selected_features_all,
+    fold_results = fold_results,
+    status = status_row
+  )
+}
+
+# ============================================================
+# 8. Run all tasks
+# ============================================================
+
+all_summary <- data.frame()
+all_oof_predictions <- data.frame()
+all_selected_features <- data.frame()
+all_fold_results <- data.frame()
+all_status <- data.frame()
+
+for (task in classification_tasks) {
+  
+  res <- tryCatch(
+    run_one_classification_task(task),
+    error = function(e) {
+      warning(paste0("Task failed: ", task$Task_ID, " | ", conditionMessage(e)))
+      
+      list(
+        summary = data.frame(),
+        oof_predictions = data.frame(),
+        selected_features = data.frame(),
+        fold_results = data.frame(),
+        status = data.frame(
+          Task_ID = task$Task_ID,
+          Task_label = task$Task_label,
+          Task_type = task$Task_type,
+          Positive_label = task$Positive_label,
+          Negative_label = task$Negative_label,
+          N_total = NA_integer_,
+          N_positive = NA_integer_,
+          N_negative = NA_integer_,
+          Status = paste0("Task failed: ", conditionMessage(e)),
+          stringsAsFactors = FALSE
+        )
+      )
+    }
+  )
+  
+  all_summary <- bind_rows(all_summary, res$summary)
+  all_oof_predictions <- bind_rows(all_oof_predictions, res$oof_predictions)
+  all_selected_features <- bind_rows(all_selected_features, res$selected_features)
+  all_fold_results <- bind_rows(all_fold_results, res$fold_results)
+  all_status <- bind_rows(all_status, res$status)
+}
+
+# ============================================================
+# 9. FDR correction, interpretation, and feature selection frequency
+# ============================================================
+
+if (nrow(all_summary) > 0) {
+  all_summary <- all_summary %>%
+    mutate(
+      DeLong_p_FDR = p.adjust(DeLong_p_combined_vs_baseline, method = "fdr"),
+      DeLong_p_formatted = vapply(DeLong_p_combined_vs_baseline, format_p, character(1)),
+      DeLong_p_FDR_formatted = vapply(DeLong_p_FDR, format_p, character(1)),
+      Delta_AUC_positive = Delta_AUC_combined_minus_baseline > 0,
+      Delta_AUC_CI_excludes_zero = Delta_AUC_boot_95CI_lower > 0 | Delta_AUC_boot_95CI_upper < 0,
+      Incremental_value_FDR_significant = DeLong_p_FDR < 0.05,
+      Result_interpretation = dplyr::case_when(
+        Delta_AUC_combined_minus_baseline > 0 &
+          DeLong_p_FDR < 0.05 &
+          Delta_AUC_boot_95CI_lower > 0 ~
+          "Consistent incremental diagnostic value of spinal cord deviations beyond baseline predictors",
+        
+        Delta_AUC_combined_minus_baseline > 0 &
+          DeLong_p_FDR < 0.05 ~
+          "Potential incremental diagnostic value; bootstrap CI should be interpreted",
+        
+        Delta_AUC_combined_minus_baseline > 0 &
+          DeLong_p_FDR >= 0.05 ~
+          "Directionally positive but not FDR-significant",
+        
+        Delta_AUC_combined_minus_baseline <= 0 ~
+          "No incremental improvement beyond baseline predictors",
+        
+        TRUE ~
+          "Indeterminate"
+      )
+    ) %>%
+    mutate(across(where(is.numeric), ~ round(.x, 5)))
+}
+
+if (nrow(all_selected_features) > 0) {
+  selected_feature_frequency <- all_selected_features %>%
+    filter(!is.na(Selected_feature), Selected_feature != "") %>%
+    group_by(Task_ID, Model, Selected_feature) %>%
+    summarise(N_selected_outer_folds = n(), .groups = "drop") %>%
+    left_join(
+      all_fold_results %>%
+        filter(Status == "Success") %>%
+        count(Task_ID, name = "N_successful_outer_folds"),
+      by = "Task_ID"
+    ) %>%
+    mutate(
+      Selection_frequency = N_selected_outer_folds / N_successful_outer_folds
+    ) %>%
+    arrange(Task_ID, Model, desc(Selection_frequency), Selected_feature)
+} else {
+  selected_feature_frequency <- data.frame()
+}
+
+# ============================================================
+# 10. Output settings and variable sets
+# ============================================================
+
+settings_out <- data.frame(
+  Parameter = c(
+    "seed",
+    "outer_k",
+    "inner_k",
+    "elastic_net_alpha",
+    "elastic_net_lambda_choice",
+    "inner_type_measure",
+    "n_boot_delta_auc",
+    "force_age_sex_in_spinal_model",
+    "baseline_model",
+    "spinal_cord_model",
+    "combined_model",
+    "main_incremental_comparison"
+  ),
+  Value = c(
+    analysis_settings$seed,
+    analysis_settings$outer_k,
+    analysis_settings$inner_k,
+    analysis_settings$elastic_net_alpha,
+    analysis_settings$elastic_net_lambda_choice,
+    analysis_settings$inner_type_measure,
+    analysis_settings$n_boot_delta_auc,
+    analysis_settings$force_age_sex_in_spinal_model,
+    "Age + Sex forced; global brain metrics selected by elastic net",
+    ifelse(
+      analysis_settings$force_age_sex_in_spinal_model,
+      "Age + Sex forced; spinal cord metrics selected by elastic net",
+      "Spinal cord metrics selected by elastic net"
+    ),
+    "Age + Sex forced; global brain metrics and spinal cord metrics selected by elastic net",
+    "Combined model AUC minus baseline model AUC"
+  ),
+  stringsAsFactors = FALSE
+)
+
+variable_sets <- bind_rows(
+  data.frame(
+    Variable_set = "Forced covariates",
+    Variable = c(age_var, sex_var),
+    stringsAsFactors = FALSE
+  ),
+  data.frame(
+    Variable_set = "Global brain metrics",
+    Variable = global_metric_vars,
+    stringsAsFactors = FALSE
+  ),
+  data.frame(
+    Variable_set = "Upper cervical spinal cord metrics",
+    Variable = spinal_metric_vars,
+    stringsAsFactors = FALSE
+  )
+)
+
+task_table <- bind_rows(
+  lapply(classification_tasks, function(x) {
+    data.frame(
+      Task_ID = x$Task_ID,
+      Task_label = x$Task_label,
+      Task_type = x$Task_type,
+      Positive_label = x$Positive_label,
+      Positive_values = paste(x$Positive_values, collapse = "; "),
+      Negative_label = x$Negative_label,
+      Negative_values = paste(x$Negative_values, collapse = "; "),
+      stringsAsFactors = FALSE
+    )
+  })
+)
+
+# ============================================================
+# 11. Create result object and save Excel
+# ============================================================
+
+result <- list(
+  Classification_summary = all_summary,
+  OOF_predictions = all_oof_predictions,
+  Fold_results = all_fold_results,
+  Task_status = all_status,
+  Selected_feature_frequency = selected_feature_frequency,
+  Selected_features_by_fold = all_selected_features,
+  Task_definitions = task_table,
+  Variable_sets = variable_sets,
+  Settings = settings_out
+)
+
+writexl::write_xlsx(result, path = out_xlsx)
+
+cat("\n============================================================\n")
+cat("Diagnostic classification analysis completed.\n")
+cat("Results saved to:\n")
+cat(out_xlsx, "\n")
+cat("============================================================\n")
+
+# ============================================================
+# 11.1 Export necessary CSV files for downstream plotting
+# ============================================================
+
+csv_dir <- file.path(out_dir, "CSV_files_for_plotting")
+dir.create(csv_dir, recursive = TRUE, showWarnings = FALSE)
+
+if (nrow(result$Classification_summary) > 0) {
+  
+  # ------------------------------------------------------------
+  # 1) Model performance table
+  # ------------------------------------------------------------
+  
+  perf_csv <- result$Classification_summary %>%
+    dplyr::select(
+      Task_ID,
+      Task_label,
+      Task_type,
+      Positive_label,
+      Negative_label,
+      N_total,
+      N_positive,
+      N_negative,
+      AUC_baseline,
+      AUC_baseline_95CI_lower,
+      AUC_baseline_95CI_upper,
+      AUC_spinal,
+      AUC_spinal_95CI_lower,
+      AUC_spinal_95CI_upper,
+      AUC_combined,
+      AUC_combined_95CI_lower,
+      AUC_combined_95CI_upper
+    ) %>%
+    tidyr::pivot_longer(
+      cols = c(
+        AUC_baseline,
+        AUC_baseline_95CI_lower,
+        AUC_baseline_95CI_upper,
+        AUC_spinal,
+        AUC_spinal_95CI_lower,
+        AUC_spinal_95CI_upper,
+        AUC_combined,
+        AUC_combined_95CI_lower,
+        AUC_combined_95CI_upper
+      ),
+      names_to = "Metric",
+      values_to = "Value"
+    ) %>%
+    dplyr::mutate(
+      Model_name = dplyr::case_when(
+        grepl("baseline", Metric) ~ "Demographic",
+        grepl("spinal", Metric) ~ "Spinal",
+        grepl("combined", Metric) ~ "Combined",
+        TRUE ~ NA_character_
+      ),
+      Statistic = dplyr::case_when(
+        grepl("95CI_lower", Metric) ~ "AUC_low_CI",
+        grepl("95CI_upper", Metric) ~ "AUC_high_CI",
+        TRUE ~ "AUC"
+      )
+    ) %>%
+    dplyr::select(
+      Task_ID,
+      Task_label,
+      Task_type,
+      Positive_label,
+      Negative_label,
+      N_total,
+      N_positive,
+      N_negative,
+      Model_name,
+      Statistic,
+      Value
+    ) %>%
+    tidyr::pivot_wider(
+      names_from = Statistic,
+      values_from = Value
+    ) %>%
+    dplyr::mutate(
+      Task = Task_ID
+    ) %>%
+    dplyr::select(
+      Task,
+      Task_label,
+      Task_type,
+      Positive_label,
+      Negative_label,
+      N_total,
+      N_positive,
+      N_negative,
+      Model_name,
+      AUC,
+      AUC_low_CI,
+      AUC_high_CI
+    ) %>%
+    dplyr::arrange(Task_type, Task, Model_name)
+  
+  utils::write.csv(
+    perf_csv,
+    file = file.path(csv_dir, "01_model_performance_all_models_AUC_95CI.csv"),
+    row.names = FALSE,
+    fileEncoding = "UTF-8"
+  )
+  
+  # ------------------------------------------------------------
+  # 2) Incremental value table
+  # ------------------------------------------------------------
+  
+  inc_csv <- result$Classification_summary %>%
+    dplyr::mutate(
+      Task = Task_ID,
+      Base_model = "Demographic",
+      New_model = "Combined",
+      Delta_AUC = Delta_AUC_combined_minus_baseline,
+      Delta_AUC_low_CI = Delta_AUC_boot_95CI_lower,
+      Delta_AUC_high_CI = Delta_AUC_boot_95CI_upper,
+      DeLong_p = DeLong_p_combined_vs_baseline,
+      DeLong_FDR_q = DeLong_p_FDR,
+      Significance = dplyr::case_when(
+        DeLong_FDR_q < 0.001 ~ "***",
+        DeLong_FDR_q < 0.01  ~ "**",
+        DeLong_FDR_q < 0.05  ~ "*",
+        TRUE ~ ""
+      )
+    ) %>%
+    dplyr::select(
+      Task,
+      Task_label,
+      Task_type,
+      Positive_label,
+      Negative_label,
+      N_total,
+      N_positive,
+      N_negative,
+      Base_model,
+      New_model,
+      AUC_baseline,
+      AUC_combined,
+      Delta_AUC,
+      Delta_AUC_low_CI,
+      Delta_AUC_high_CI,
+      N_boot_success,
+      DeLong_p,
+      DeLong_FDR_q,
+      Significance,
+      Result_interpretation
+    ) %>%
+    dplyr::arrange(Task_type, Task)
+  
+  utils::write.csv(
+    inc_csv,
+    file = file.path(csv_dir, "02_incremental_value_Delta_AUC_with_FDR.csv"),
+    row.names = FALSE,
+    fileEncoding = "UTF-8"
+  )
+}
+
+# ------------------------------------------------------------
+# 3) Other CSV files
+# ------------------------------------------------------------
+
+utils::write.csv(
+  result$OOF_predictions,
+  file = file.path(csv_dir, "03_out_of_fold_predictions_all_tasks.csv"),
+  row.names = FALSE,
+  fileEncoding = "UTF-8"
+)
+
+utils::write.csv(
+  result$Task_status,
+  file = file.path(csv_dir, "04_task_status.csv"),
+  row.names = FALSE,
+  fileEncoding = "UTF-8"
+)
+
+utils::write.csv(
+  result$Selected_feature_frequency,
+  file = file.path(csv_dir, "05_selected_feature_frequency.csv"),
+  row.names = FALSE,
+  fileEncoding = "UTF-8"
+)
+
+utils::write.csv(
+  result$Fold_results,
+  file = file.path(csv_dir, "06_fold_results.csv"),
+  row.names = FALSE,
+  fileEncoding = "UTF-8"
+)
+
+utils::write.csv(
+  result$Selected_features_by_fold,
+  file = file.path(csv_dir, "07_selected_features_by_fold.csv"),
+  row.names = FALSE,
+  fileEncoding = "UTF-8"
+)
+
+cat("\n============================================================\n")
+cat("CSV files for downstream plotting saved to:\n")
+cat(csv_dir, "\n")
+cat("============================================================\n")
+
+# ============================================================
+# 12. Quick console checks
+# ============================================================
+
+cat("\nSummary of tasks:\n")
+print(result$Task_status)
+
+cat("\nAUC summary:\n")
+print(
+  result$Classification_summary %>%
+    dplyr::select(
+      Task_ID,
+      N_total,
+      N_positive,
+      N_negative,
+      AUC_baseline,
+      AUC_spinal,
+      AUC_combined,
+      Delta_AUC_combined_minus_baseline,
+      Delta_AUC_boot_95CI_lower,
+      Delta_AUC_boot_95CI_upper,
+      DeLong_p_combined_vs_baseline,
+      DeLong_p_FDR,
+      Result_interpretation
+    )
+)
+
+cat("\nYou can now view results using:\n")
+cat("View(result$Classification_summary)\n")
+cat("View(result$Task_status)\n")
+cat("View(result$Selected_feature_frequency)\n")
+
+# ============================================================
+# 13. Generate diagnostic classification figures
+#     Use CSV files generated above for summary figure
+# ============================================================
+
+required_plot_packages <- c("ggplot2", "dplyr", "tidyr", "pROC", "patchwork")
+
+for (pkg in required_plot_packages) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg)
+  }
+}
+
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(pROC)
+library(patchwork)
+
+# ------------------------------------------------------------
+# Check result object
+# ------------------------------------------------------------
+
+if (!exists("result")) {
+  stop("Object 'result' not found. Please run the main diagnostic classification script first.")
+}
+
+if (nrow(result$Classification_summary) == 0) {
+  stop("result$Classification_summary has 0 rows. No classification results are available for plotting.")
+}
+
+if (nrow(result$OOF_predictions) == 0) {
+  stop("result$OOF_predictions has 0 rows. No out-of-fold predictions are available for plotting.")
+}
+
+# ------------------------------------------------------------
+# Output directories
+# ------------------------------------------------------------
+
+figure_dir <- file.path(out_dir, "Diagnostic_classification_figures")
+roc_dir <- file.path(figure_dir, "ROC_curves_by_task")
+
+dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(roc_dir, recursive = TRUE, showWarnings = FALSE)
+
+# ------------------------------------------------------------
+# Helper functions
+# ------------------------------------------------------------
+
+make_safe_filename <- function(x) {
+  x <- gsub("[^A-Za-z0-9_]+", "_", x)
+  x <- gsub("_+", "_", x)
+  x <- gsub("^_|_$", "", x)
+  x
+}
+
+make_roc_df <- function(dat, prob_var, model_label) {
+  
+  tmp <- dat %>%
+    dplyr::select(Outcome, all_of(prob_var)) %>%
+    dplyr::filter(
+      !is.na(Outcome),
+      !is.na(.data[[prob_var]]),
+      Outcome %in% c(0, 1)
+    )
+  
+  if (nrow(tmp) < 5 || length(unique(tmp$Outcome)) < 2) {
+    return(data.frame())
+  }
+  
+  roc_obj <- tryCatch(
+    pROC::roc(
+      response = tmp$Outcome,
+      predictor = tmp[[prob_var]],
+      levels = c(0, 1),
+      direction = "<",
+      quiet = TRUE
+    ),
+    error = function(e) NULL
+  )
+  
+  if (is.null(roc_obj)) {
+    return(data.frame())
+  }
+  
+  roc_coords <- pROC::coords(
+    roc_obj,
+    x = "all",
+    ret = c("specificity", "sensitivity"),
+    transpose = FALSE
+  )
+  
+  data.frame(
+    FPR = 1 - roc_coords$specificity,
+    TPR = roc_coords$sensitivity,
+    Model = model_label,
+    AUC = as.numeric(pROC::auc(roc_obj)),
+    stringsAsFactors = FALSE
+  )
+}
+
+# ============================================================
+# 13.1 ROC curves for each classification task
+# ============================================================
+
+for (task_id_use in unique(result$Classification_summary$Task_ID)) {
+  
+  task_pred <- result$OOF_predictions %>%
+    dplyr::filter(Task_ID == task_id_use)
+  
+  task_sum <- result$Classification_summary %>%
+    dplyr::filter(Task_ID == task_id_use)
+  
+  if (nrow(task_pred) == 0 || nrow(task_sum) == 0) {
+    next
+  }
+  
+  task_label_use <- task_sum$Task_label[1]
+  
+  roc_df <- dplyr::bind_rows(
+    make_roc_df(task_pred, "Prob_baseline", "Baseline model"),
+    make_roc_df(task_pred, "Prob_spinal", "Spinal cord model"),
+    make_roc_df(task_pred, "Prob_combined", "Combined model")
+  )
+  
+  if (nrow(roc_df) == 0) {
+    next
+  }
+  
+  auc_labels <- data.frame(
+    Model = c(
+      "Baseline model",
+      "Spinal cord model",
+      "Combined model"
+    ),
+    AUC_text = c(
+      paste0("Baseline model, AUC = ", sprintf("%.3f", task_sum$AUC_baseline[1])),
+      paste0("Spinal cord model, AUC = ", sprintf("%.3f", task_sum$AUC_spinal[1])),
+      paste0("Combined model, AUC = ", sprintf("%.3f", task_sum$AUC_combined[1]))
+    ),
+    stringsAsFactors = FALSE
+  )
+  
+  roc_df <- roc_df %>%
+    dplyr::left_join(auc_labels, by = "Model") %>%
+    dplyr::mutate(
+      AUC_text = factor(
+        AUC_text,
+        levels = auc_labels$AUC_text
+      )
+    )
+  
+  p_roc <- ggplot(
+    roc_df,
+    aes(x = FPR, y = TPR, color = AUC_text)
+  ) +
+    geom_line(linewidth = 0.8) +
+    geom_abline(
+      slope = 1,
+      intercept = 0,
+      linetype = "dashed",
+      linewidth = 0.4,
+      color = "grey60"
+    ) +
+    coord_equal() +
+    labs(
+      title = task_label_use,
+      x = "1 - Specificity",
+      y = "Sensitivity",
+      color = NULL
+    ) +
+    theme_classic(base_size = 8) +
+    theme(
+      text = element_text(color = "black"),
+      axis.text = element_text(color = "black"),
+      axis.title = element_text(color = "black"),
+      plot.title = element_text(face = "bold", color = "black"),
+      legend.position = "bottom"
+    )
+  
+  out_roc_tiff <- file.path(
+    roc_dir,
+    paste0(make_safe_filename(task_id_use), "_ROC_curve.tiff")
+  )
+  
+  ggsave(
+    filename = out_roc_tiff,
+    plot = p_roc,
+    width = 8,
+    height = 7,
+    units = "cm",
+    dpi = 600,
+    device = "tiff",
+    compression = "lzw",
+    bg = "white"
+  )
+}
+
+# ============================================================
+# 13.2 Reference-style AUC + Delta-AUC summary figure
+#      Directly read generated CSV files
+# ============================================================
+
+perf <- read.csv(
+  file.path(csv_dir, "01_model_performance_all_models_AUC_95CI.csv"),
+  stringsAsFactors = FALSE
+)
+
+inc <- read.csv(
+  file.path(csv_dir, "02_incremental_value_Delta_AUC_with_FDR.csv"),
+  stringsAsFactors = FALSE
+)
+
+# ------------------------------------------------------------
+# Plot settings
+# ------------------------------------------------------------
+
+remove_mci_vs_hc_from_final_figure <- TRUE
+
+# Important:
+# Your baseline model is Age + Sex forced + global brain metrics selected by elastic net.
+# If you insist on displaying "Age + sex + ICV", change the following label manually.
+baseline_display_label <- "Age + sex + global brain"
+
+format_model_label <- function(x) {
+  dplyr::recode(
+    as.character(x),
+    "Demographic" = baseline_display_label,
+    "Baseline"    = baseline_display_label,
+    "Spinal"      = "Spinal cord",
+    "Combined"    = "Combined",
+    .default      = as.character(x)
+  )
+}
+
+make_task_label_for_plot <- function(task_type, positive_label, negative_label) {
+  
+  positive_label <- dplyr::recode(
+    as.character(positive_label),
+    "SVD" = "CSVD",
+    .default = as.character(positive_label)
+  )
+  
+  negative_label <- dplyr::recode(
+    as.character(negative_label),
+    "SVD" = "CSVD",
+    .default = as.character(negative_label)
+  )
+  
+  ifelse(
+    task_type == "Disease_vs_HC",
+    paste0("HC vs ", positive_label),
+    paste0(positive_label, " vs ", negative_label)
+  )
+}
+
+
+drop_tasks <- c("MCI_vs_HC", "HC_vs_MCI")
+
+if (remove_mci_vs_hc_from_final_figure) {
+  perf <- perf %>%
+    filter(!(Task %in% drop_tasks)) %>%
+    filter(!(Positive_label == "MCI" & Negative_label %in% c("HC", "HCs")))
+  
+  inc <- inc %>%
+    filter(!(Task %in% drop_tasks)) %>%
+    filter(!(Positive_label == "MCI" & Negative_label %in% c("HC", "HCs")))
+}
+
+perf <- perf %>%
+  mutate(
+    Model_label = format_model_label(Model_name),
+    Task_label_plot = make_task_label_for_plot(
+      Task_type,
+      Positive_label,
+      Negative_label
+    ),
+    Task_group = ifelse(
+      Task_type == "Disease_vs_HC",
+      "Disease vs HC",
+      "Pairwise disease"
+    )
+  )
+
+inc_plot <- inc %>%
+  filter(New_model == "Combined") %>%
+  mutate(
+    Task_label_plot = make_task_label_for_plot(
+      Task_type,
+      Positive_label,
+      Negative_label
+    ),
+    Task_group = ifelse(
+      Task_type == "Disease_vs_HC",
+      "Disease vs HC",
+      "Pairwise disease"
+    ),
+    Final_label = case_when(
+      DeLong_FDR_q < 0.001 ~ "***",
+      DeLong_FDR_q < 0.01  ~ "**",
+      DeLong_FDR_q < 0.05  ~ "*",
+      TRUE ~ ""
+    )
+  )
+
+# Reference order.
+# Tasks not present in your data will be ignored automatically.
+task_order_ref <- c(
+  "HC vs AD",
+  "HC vs PD",
+  "HC vs CSVD",
+  "HC vs MS",
+  "HC vs NMOSD",
+  "HC vs MOGAD",
+  "NMOSD vs MOGAD",
+  "MS vs MOGAD",
+  "MS vs NMOSD",
+  "MCI vs AD"
+)
+
+task_order_present <- c(
+  task_order_ref[task_order_ref %in% unique(perf$Task_label_plot)],
+  setdiff(unique(perf$Task_label_plot), task_order_ref)
+)
+
+perf <- perf %>%
+  mutate(
+    Task_label_plot = factor(Task_label_plot, levels = rev(task_order_present)),
+    Task_group = factor(Task_group, levels = c("Disease vs HC", "Pairwise disease")),
+    Model_label = factor(
+      Model_label,
+      levels = c(baseline_display_label, "Spinal cord", "Combined")
+    )
+  )
+
+inc_plot <- inc_plot %>%
+  filter(Task_label_plot %in% task_order_present) %>%
+  mutate(
+    Task_label_plot = factor(Task_label_plot, levels = levels(perf$Task_label_plot)),
+    Task_group = factor(Task_group, levels = levels(perf$Task_group))
+  )
+
+# ------------------------------------------------------------
+# Theme and colors
+# ------------------------------------------------------------
+
+model_colors <- c("#808080", "#E69F00", "#0072B2")
+names(model_colors) <- c(baseline_display_label, "Spinal cord", "Combined")
+
+theme_nature <- theme_classic(base_size = 8) +
+  theme(
+    axis.line = element_line(linewidth = 0.5, colour = "black"),
+    axis.text.x = element_text(colour = "black", size = 8),
+    axis.text.y = element_text(colour = "black", size = 7),
+    axis.title = element_text(colour = "black", size = 8),
+    plot.title = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.spacing = unit(0.3, "lines"),
+    legend.title = element_blank(),
+    legend.position = "top",
+    legend.text = element_text(size = 8),
+    legend.key.size = unit(0.5, "cm"),
+    strip.background = element_rect(fill = "grey95", colour = NA),
+    strip.text = element_text(size = 7, face = "bold", colour = "black")
+  )
+
+dodge_width <- position_dodge(width = 0.4)
+y_boundaries <- seq(1.5, 50, by = 1)
+
+# ------------------------------------------------------------
+# Left panel: AUC
+# ------------------------------------------------------------
+
+p_auc <- ggplot(
+  perf,
+  aes(x = AUC, y = Task_label_plot, colour = Model_label)
+) +
+  geom_hline(
+    yintercept = y_boundaries,
+    colour = "grey85",
+    linetype = "dashed",
+    linewidth = 0.5
+  ) +
+  geom_vline(
+    xintercept = 0.5,
+    linetype = "solid",
+    linewidth = 0.5,
+    colour = "grey70"
+  ) +
+  geom_errorbarh(
+    aes(xmin = AUC_low_CI, xmax = AUC_high_CI),
+    height = 0,
+    linewidth = 0.6,
+    alpha = 0.8,
+    position = dodge_width
+  ) +
+  geom_point(
+    aes(fill = Model_label),
+    shape = 21,
+    size = 2.5,
+    stroke = 0.6,
+    colour = "white",
+    position = dodge_width
+  ) +
+  scale_colour_manual(values = model_colors) +
+  scale_fill_manual(values = model_colors) +
+  coord_cartesian(xlim = c(0.45, 1.00)) +
+  scale_x_continuous(breaks = seq(0.5, 1.0, 0.1)) +
+  facet_grid(
+    Task_group ~ .,
+    scales = "free_y",
+    space = "free_y"
+  ) +
+  labs(
+    x = "AUC (95% CI)",
+    y = NULL
+  ) +
+  theme_nature
+
+# ------------------------------------------------------------
+# Right panel: Delta AUC
+# ------------------------------------------------------------
+
+x_min_delta <- min(inc_plot$Delta_AUC_low_CI, 0, na.rm = TRUE) - 0.02
+x_max_delta <- max(inc_plot$Delta_AUC_high_CI, 0, na.rm = TRUE) + 0.10
+
+p_delta <- ggplot(
+  inc_plot,
+  aes(x = Delta_AUC, y = Task_label_plot)
+) +
+  geom_hline(
+    yintercept = y_boundaries,
+    colour = "grey85",
+    linetype = "dashed",
+    linewidth = 0.5
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "solid",
+    linewidth = 0.5,
+    colour = "grey70"
+  ) +
+  geom_errorbarh(
+    aes(xmin = Delta_AUC_low_CI, xmax = Delta_AUC_high_CI),
+    height = 0,
+    linewidth = 0.6,
+    colour = "#0072B2"
+  ) +
+  geom_point(
+    shape = 21,
+    size = 2.5,
+    stroke = 0.6,
+    fill = "#0072B2",
+    colour = "white"
+  ) +
+  geom_text(
+    data = inc_plot %>% filter(Final_label != ""),
+    aes(
+      x = Delta_AUC_high_CI + 0.008,
+      label = Final_label
+    ),
+    hjust = 0,
+    vjust = 0.6,
+    size = 4,
+    colour = "black"
+  ) +
+  coord_cartesian(
+    xlim = c(x_min_delta, x_max_delta),
+    clip = "off"
+  ) +
+  facet_grid(
+    Task_group ~ .,
+    scales = "free_y",
+    space = "free_y"
+  ) +
+  labs(
+    x = paste0("\u0394AUC (Combined vs ", baseline_display_label, ")"),
+    y = NULL
+  ) +
+  theme_nature +
+  theme(
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    axis.line.y = element_blank(),
+    strip.text = element_blank(),
+    strip.background = element_blank(),
+    legend.position = "none",
+    plot.margin = margin(t = 2, r = 18, b = 2, l = 2)
+  )
+
+# ------------------------------------------------------------
+# Combine panels
+# ------------------------------------------------------------
+
+p_final <- p_auc + p_delta +
+  plot_layout(widths = c(1.3, 1), guides = "collect") &
+  theme(
+    legend.position = "top",
+    legend.justification = "center",
+    legend.margin = margin(t = 0, r = 0, b = 0, l = 0),
+    legend.box.margin = margin(t = 0, r = 0, b = -8, l = 0)
+  )
+
+# ------------------------------------------------------------
+# Save final summary figure
+# ------------------------------------------------------------
+
+ggsave(
+  file.path(figure_dir, "Figure_diagnostic_AUC_DeltaAUC_reference_style.png"),
+  p_final,
+  width = 15.5,
+  height = 8,
+  units = "cm",
+  dpi = 600,
+  bg = "white"
+)
+
+ggsave(
+  file.path(figure_dir, "Figure_diagnostic_AUC_DeltaAUC_reference_style.pdf"),
+  p_final,
+  width = 15.5,
+  height = 8,
+  units = "cm",
+  device = grDevices::cairo_pdf,
+  bg = "white"
+)
+
+ggsave(
+  file.path(figure_dir, "Figure_diagnostic_AUC_DeltaAUC_reference_style.tiff"),
+  p_final,
+  width = 15.5,
+  height = 8,
+  units = "cm",
+  dpi = 600,
+  device = "tiff",
+  compression = "lzw",
+  bg = "white"
+)
+
+print(p_final)
+
+cat("\n============================================================\n")
+cat("Figures saved to:\n")
+cat(figure_dir, "\n")
+cat("\nROC curves saved to:\n")
+cat(roc_dir, "\n")
+cat("\nCSV files saved to:\n")
+cat(csv_dir, "\n")
+cat("============================================================\n")
