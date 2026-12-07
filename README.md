@@ -61,11 +61,7 @@ missing_packages <- setdiff(additional_packages, rownames(installed.packages()))
 if (length(missing_packages)) install.packages(missing_packages)
 ```
 
-### Configure paths before running
 
-- **01 and 02:** Replace the example `E:/` paths with local paths. Set `datapath` to the absolute path of the repository's `R/` directory and align script 02's `model_dir` with script 01's `spinalcord/normative_models/` output. For Excel MRI input, select the appropriate worksheet in script 02.
-- **Shared functions:** Scripts 01–03 and 08 reference `101.common-functions.r`. The current checkout contains `R/100.common-functions.r`. Update the corresponding `source()` calls, including any calls within the shared helpers, or provide a local copy under the expected filename. Preserve access to `102.gamlss-recode.r`, which is sourced by the common functions file. Script 03 changes into `data/` before loading its helpers, and script 08 points its helper paths at `scripts/`. Point these at the actual helper files under `R/` and resolve nested sources from that directory.
-- **03:** Check the expected group-comparison input format before running. The script looks under `results/Normative_model_fit/spinalcord/` for `*_our_model.rds` files containing fields such as `i`, `Zscore`, `all_data`, and `all_data_original`. Scripts 01 and 02 write different filenames and object structures. Supply compatible group-comparison inputs or adapt the reader to the current score tables. The spinal cord branch also compares `i_zzz_feature` against a hard-coded backslash path. Use the same path construction on both sides of that check.
 
 For scripts with repository-relative inputs, invoke the exact path shown in the tree. For example, once the corresponding workbook is in place:
 
