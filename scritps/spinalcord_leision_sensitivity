@@ -1,0 +1,1743 @@
+# ============================================================
+# 0. Load required packages
+# ============================================================
+
+library(openxlsx)
+library(dplyr)
+library(ggplot2)
+library(rstatix)
+library(gridExtra)
+library(grid)
+
+
+# ============================================================
+# 1. File paths
+# ============================================================
+
+data_path <- file.path("data", "all_data_with_spinal_lesion.xlsx")
+
+output_dir <- file.path("results", "spinal_lesion_analysis")
+
+if (!dir.exists(output_dir)) {
+  dir.create(
+    output_dir,
+    recursive = TRUE
+  )
+}
+
+
+# ============================================================
+# 2. Read data
+# ============================================================
+
+data <- read.xlsx(data_path)
+
+# Ensure Excel column names are unique.
+names(data) <- make.unique(
+  names(data),
+  sep = "_dup"
+)
+
+cat(
+  "\nData loaded. Total sample size: ",
+  nrow(data),
+  "\n"
+)
+
+
+# ============================================================
+# 3. Harmonize diagnosis labels
+# ============================================================
+
+data <- data %>%
+  mutate(
+    Diagnosis = case_when(
+      Diagnosis %in% c(
+        "AQP4Pos_NMOSD",
+        "NMO",
+        "NMOSD"
+      ) ~ "NMOSD",
+      
+      Diagnosis == "MS" ~ "MS",
+      
+      Diagnosis == "MOGAD" ~ "MOGAD",
+      
+      TRUE ~ as.character(Diagnosis)
+    )
+  )
+
+cat("\nSample size by diagnosis:\n")
+
+print(
+  table(
+    data$Diagnosis,
+    useNA = "ifany"
+  )
+)
+
+
+# ============================================================
+# 4. Define the 12 metrics and their display names
+# ============================================================
+
+feature_display_map <- c(
+  "MUCCA" = "MUCCA",
+  
+  "APD"   = "C1-C3 APD",
+  "RLD"   = "C1-C3 RLD",
+  
+  "CSA1"  = "C1 CSA",
+  "CSA2"  = "C2 CSA",
+  "CSA3"  = "C3 CSA",
+  
+  "APD1"  = "C1 APD",
+  "APD2"  = "C2 APD",
+  "APD3"  = "C3 APD",
+  
+  "RLD1"  = "C1 RLD",
+  "RLD2"  = "C2 RLD",
+  "RLD3"  = "C3 RLD"
+)
+
+metrics <- paste0(
+  names(feature_display_map),
+  "_Zscore"
+)
+
+diagnoses <- c(
+  "MS",
+  "NMOSD",
+  "MOGAD"
+)
+
+cat("\nThe 12 Z-score metrics included in this analysis:\n")
+print(metrics)
+
+
+# ============================================================
+# 5. Check required variables
+# ============================================================
+
+required_columns <- c(
+  "Diagnosis",
+  "spinalcord_leision",
+  metrics
+)
+
+missing_columns <- setdiff(
+  required_columns,
+  names(data)
+)
+
+if (length(missing_columns) > 0) {
+  
+  cat(
+    "\n==================================================\n"
+  )
+  
+  cat(
+    "The following variables are missing from the Excel workbook:\n"
+  )
+  
+  print(missing_columns)
+  
+  cat(
+    "==================================================\n"
+  )
+  
+  stop(
+    "Check the Z-score column names."
+  )
+}
+
+
+# ============================================================
+# 6. Convert Z scores to numeric values
+# ============================================================
+
+data <- data %>%
+  mutate(
+    across(
+      all_of(metrics),
+      ~ suppressWarnings(
+        as.numeric(
+          as.character(.x)
+        )
+      )
+    )
+  )
+
+
+# ============================================================
+# 7. Standardize spinalcord_leision
+# ============================================================
+
+data <- data %>%
+  mutate(
+    spinalcord_leision = case_when(
+      
+      as.character(spinalcord_leision) %in% c(
+        "0",
+        "No lesion"
+      ) ~ "No lesion",
+      
+      as.character(spinalcord_leision) %in% c(
+        "1",
+        "With lesion"
+      ) ~ "With lesion",
+      
+      TRUE ~ NA_character_
+    )
+  )
+
+
+# ============================================================
+# 8. Build the analysis dataset
+# ============================================================
+
+analysis_data <- data %>%
+  filter(
+    Diagnosis %in% diagnoses
+  ) %>%
+  filter(
+    !is.na(spinalcord_leision)
+  ) %>%
+  mutate(
+    Diagnosis = factor(
+      Diagnosis,
+      levels = diagnoses
+    ),
+    
+    spinalcord_leision = factor(
+      spinalcord_leision,
+      levels = c(
+        "No lesion",
+        "With lesion"
+      )
+    )
+  )
+
+
+# ============================================================
+# 9. Inspect sample sizes
+# ============================================================
+
+cat(
+  "\n==================================================\n"
+)
+
+cat(
+  "Sample size by diagnosis and spinal cord lesion status:\n"
+)
+
+print(
+  table(
+    analysis_data$Diagnosis,
+    analysis_data$spinalcord_leision,
+    useNA = "ifany"
+  )
+)
+
+cat(
+  "==================================================\n"
+)
+
+
+# ============================================================
+# 10. Nature-style colors
+# ============================================================
+
+nature_colors <- c(
+  "No lesion"   = "#4C72B0",
+  "With lesion" = "#C95A5A"
+)
+
+
+# ============================================================
+# 11. Statistical analysis function for one metric
+# ============================================================
+
+analyze_metric <- function(
+    data,
+    metric,
+    diagnosis,
+    group_var = "spinalcord_leision"
+) {
+  
+  # Keep nonmissing values for the current diagnosis and metric.
+  subset_data <- data %>%
+    filter(
+      Diagnosis == diagnosis
+    ) %>%
+    filter(
+      !is.na(.data[[metric]])
+    )
+  
+  # Check the minimum total sample size.
+  if (nrow(subset_data) < 5) {
+    
+    cat(
+      diagnosis,
+      " - ",
+      metric,
+      ": Fewer than five valid observations. Skipped.\n",
+      sep = ""
+    )
+    
+    return(NULL)
+  }
+  
+  # Sample sizes for both groups
+  group_counts <- table(
+    subset_data[[group_var]]
+  )
+  
+  group_counts <- group_counts[
+    group_counts > 0
+  ]
+  
+  if (length(group_counts) < 2) {
+    
+    cat(
+      diagnosis,
+      " - ",
+      metric,
+      ": Only one group is present. Skipped.\n",
+      sep = ""
+    )
+    
+    return(NULL)
+  }
+  
+  if (any(group_counts < 3)) {
+    
+    cat(
+      diagnosis,
+      " - ",
+      metric,
+      ": At least one group has fewer than three observations. Skipped.\n",
+      sep = ""
+    )
+    
+    return(NULL)
+  }
+  
+  
+  # ==========================================================
+  # Shapiro-Wilk test for normality
+  # ==========================================================
+  
+  normality_test <- subset_data %>%
+    group_by(
+      !!sym(group_var)
+    ) %>%
+    shapiro_test(
+      !!sym(metric)
+    )
+  
+  all_normal <- all(
+    normality_test$p > 0.05
+  )
+  
+  
+  # ==========================================================
+  # Normal data: t-test or Welch t-test
+  # ==========================================================
+  
+  if (all_normal) {
+    
+    levene_result <- subset_data %>%
+      levene_test(
+        as.formula(
+          paste(
+            metric,
+            "~",
+            group_var
+          )
+        )
+      )
+    
+    equal_variance <- (
+      levene_result$p > 0.05
+    )
+    
+    stat_test <- subset_data %>%
+      t_test(
+        as.formula(
+          paste(
+            metric,
+            "~",
+            group_var
+          )
+        ),
+        var.equal = equal_variance
+      )
+    
+    if (equal_variance) {
+      
+      test_method <- "Independent t-test"
+      
+    } else {
+      
+      test_method <- "Welch t-test"
+    }
+    
+    desc_stats <- subset_data %>%
+      group_by(
+        !!sym(group_var)
+      ) %>%
+      get_summary_stats(
+        !!sym(metric),
+        type = "mean_sd"
+      )
+    
+    is_parametric <- TRUE
+    
+    
+  } else {
+    
+    # ========================================================
+    # Non-normal data: Mann-Whitney U test
+    # ========================================================
+    
+    stat_test <- subset_data %>%
+      wilcox_test(
+        as.formula(
+          paste(
+            metric,
+            "~",
+            group_var
+          )
+        )
+      )
+    
+    test_method <- "Mann-Whitney U test"
+    
+    desc_stats <- subset_data %>%
+      group_by(
+        !!sym(group_var)
+      ) %>%
+      get_summary_stats(
+        !!sym(metric),
+        type = "median_iqr"
+      )
+    
+    is_parametric <- FALSE
+  }
+  
+  
+  # Sample sizes
+  group_sizes <- subset_data %>%
+    group_by(
+      !!sym(group_var)
+    ) %>%
+    summarise(
+      n = n(),
+      .groups = "drop"
+    )
+  
+  
+  # Return results
+  return(
+    list(
+      diagnosis = diagnosis,
+      metric = metric,
+      subset_data = subset_data,
+      test_method = test_method,
+      p_value_raw = stat_test$p,
+      desc_stats = desc_stats,
+      normality_test = normality_test,
+      group_sizes = group_sizes,
+      is_parametric = is_parametric
+    )
+  )
+}
+
+
+# ============================================================
+# 12. Run the analyses
+# ============================================================
+
+results <- list()
+
+for (diagnosis in diagnoses) {
+  
+  for (metric in metrics) {
+    
+    cat(
+      "\n",
+      diagnosis,
+      " - ",
+      metric,
+      "\n",
+      sep = ""
+    )
+    
+    result <- analyze_metric(
+      data = analysis_data,
+      metric = metric,
+      diagnosis = diagnosis
+    )
+    
+    if (!is.null(result)) {
+      
+      result_name <- paste(
+        diagnosis,
+        metric,
+        sep = "__"
+      )
+      
+      results[[result_name]] <- result
+    }
+  }
+}
+
+if (length(results) == 0) {
+  
+  stop(
+    "No valid statistical results were generated."
+  )
+}
+
+
+# ============================================================
+# 13. Safe extraction functions
+# ============================================================
+
+first_or_na <- function(x) {
+  
+  if (length(x) == 0) {
+    return(NA)
+  }
+  
+  return(x[1])
+}
+
+
+# ============================================================
+# 14. Build the statistical summary table
+# ============================================================
+
+summary_list <- list()
+
+for (i in seq_along(results)) {
+  
+  result <- results[[i]]
+  
+  with_lesion <- result$desc_stats %>%
+    filter(
+      spinalcord_leision == "With lesion"
+    )
+  
+  no_lesion <- result$desc_stats %>%
+    filter(
+      spinalcord_leision == "No lesion"
+    )
+  
+  
+  if (result$is_parametric) {
+    
+    with_stat1 <- first_or_na(
+      with_lesion$mean
+    )
+    
+    with_stat2 <- first_or_na(
+      with_lesion$sd
+    )
+    
+    no_stat1 <- first_or_na(
+      no_lesion$mean
+    )
+    
+    no_stat2 <- first_or_na(
+      no_lesion$sd
+    )
+    
+    stat1_label <- "Mean"
+    stat2_label <- "SD"
+    
+  } else {
+    
+    with_stat1 <- first_or_na(
+      with_lesion$median
+    )
+    
+    with_stat2 <- first_or_na(
+      with_lesion$iqr
+    )
+    
+    no_stat1 <- first_or_na(
+      no_lesion$median
+    )
+    
+    no_stat2 <- first_or_na(
+      no_lesion$iqr
+    )
+    
+    stat1_label <- "Median"
+    stat2_label <- "IQR"
+  }
+  
+  
+  n_with <- result$group_sizes %>%
+    filter(
+      spinalcord_leision == "With lesion"
+    ) %>%
+    pull(n)
+  
+  n_with <- first_or_na(n_with)
+  
+  
+  n_no <- result$group_sizes %>%
+    filter(
+      spinalcord_leision == "No lesion"
+    ) %>%
+    pull(n)
+  
+  n_no <- first_or_na(n_no)
+  
+  
+  feature_name <- gsub(
+    "_Zscore",
+    "",
+    result$metric
+  )
+  
+  display_name <- unname(
+    feature_display_map[feature_name]
+  )
+  
+  if (
+    length(display_name) == 0 ||
+    is.na(display_name)
+  ) {
+    
+    display_name <- feature_name
+  }
+  
+  
+  summary_list[[i]] <- data.frame(
+    
+    Diagnosis = result$diagnosis,
+    
+    Metric = result$metric,
+    
+    Display_Name = display_name,
+    
+    Test_Method = result$test_method,
+    
+    P_Value_raw = result$p_value_raw,
+    
+    With_Lesion_N = n_with,
+    
+    No_Lesion_N = n_no,
+    
+    With_Lesion_Stat1 = with_stat1,
+    
+    With_Lesion_Stat2 = with_stat2,
+    
+    No_Lesion_Stat1 = no_stat1,
+    
+    No_Lesion_Stat2 = no_stat2,
+    
+    Stat1_Label = stat1_label,
+    
+    Stat2_Label = stat2_label,
+    
+    stringsAsFactors = FALSE
+  )
+}
+
+summary_table <- bind_rows(
+  summary_list
+)
+
+
+# ============================================================
+# 15. Benjamini-Hochberg FDR adjustment
+#
+# Adjust across the 12 metrics separately within each diagnosis.
+# ============================================================
+
+summary_table <- summary_table %>%
+  group_by(
+    Diagnosis
+  ) %>%
+  mutate(
+    P_FDR_raw = p.adjust(
+      P_Value_raw,
+      method = "BH"
+    )
+  ) %>%
+  ungroup()
+
+
+# ============================================================
+# 16. Display results
+# ============================================================
+
+summary_table <- summary_table %>%
+  mutate(
+    
+    P_Value = round(
+      P_Value_raw,
+      3
+    ),
+    
+    P_FDR = round(
+      P_FDR_raw,
+      3
+    ),
+    
+    FDR_Significant = ifelse(
+      P_FDR_raw < 0.05,
+      "Yes",
+      "No"
+    ),
+    
+    With_Lesion_Stat1 = round(
+      With_Lesion_Stat1,
+      3
+    ),
+    
+    With_Lesion_Stat2 = round(
+      With_Lesion_Stat2,
+      3
+    ),
+    
+    No_Lesion_Stat1 = round(
+      No_Lesion_Stat1,
+      3
+    ),
+    
+    No_Lesion_Stat2 = round(
+      No_Lesion_Stat2,
+      3
+    )
+  )
+
+
+summary_table <- summary_table %>%
+  select(
+    Diagnosis,
+    Metric,
+    Display_Name,
+    Test_Method,
+    P_Value,
+    P_FDR,
+    FDR_Significant,
+    P_Value_raw,
+    P_FDR_raw,
+    With_Lesion_N,
+    No_Lesion_N,
+    With_Lesion_Stat1,
+    With_Lesion_Stat2,
+    No_Lesion_Stat1,
+    No_Lesion_Stat2,
+    Stat1_Label,
+    Stat2_Label
+  )
+
+
+# ============================================================
+# 17. Nature-style violin plot function
+# ============================================================
+
+create_violin_plot <- function(
+    result,
+    fdr_p
+) {
+  
+  # ----------------------------------------------------------
+  # Note:
+  # subset_data is defined and used within this function.
+  # ----------------------------------------------------------
+  
+  subset_data_local <- result$subset_data
+  metric_local <- result$metric
+  
+  
+  # ----------------------------------------------------------
+  # Validate the plot data
+  # ----------------------------------------------------------
+  
+  if (
+    is.null(subset_data_local) ||
+    nrow(subset_data_local) == 0
+  ) {
+    
+    stop(
+      paste0(
+        "No plot data for: ",
+        result$diagnosis,
+        " - ",
+        metric_local
+      )
+    )
+  }
+  
+  
+  if (
+    !metric_local %in% names(subset_data_local)
+  ) {
+    
+    stop(
+      paste0(
+        "Metric missing from the plot data: ",
+        metric_local
+      )
+    )
+  }
+  
+  
+  # ----------------------------------------------------------
+  # Metric name
+  # ----------------------------------------------------------
+  
+  feature_name <- gsub(
+    "_Zscore",
+    "",
+    metric_local
+  )
+  
+  display_name <- unname(
+    feature_display_map[feature_name]
+  )
+  
+  if (
+    length(display_name) == 0 ||
+    is.na(display_name)
+  ) {
+    
+    display_name <- feature_name
+  }
+  
+  
+  # ==========================================================
+  # FDR-adjusted p-value label
+  # ==========================================================
+  
+  if (fdr_p < 0.001) {
+    
+    p_label <- "pFDR < 0.001"
+    
+  } else {
+    
+    p_label <- paste0(
+      "pFDR = ",
+      sprintf(
+        "%.3f",
+        fdr_p
+      )
+    )
+  }
+  
+  
+  # ==========================================================
+  # Y-axis limits
+  # ==========================================================
+  
+  y_values <- subset_data_local[[metric_local]]
+  
+  raw_min <- min(
+    y_values,
+    na.rm = TRUE
+  )
+  
+  raw_max <- max(
+    y_values,
+    na.rm = TRUE
+  )
+  
+  y_bottom_base <- min(
+    raw_min,
+    0
+  )
+  
+  y_top_base <- max(
+    raw_max,
+    0
+  )
+  
+  y_range <- y_top_base - y_bottom_base
+  
+  if (
+    !is.finite(y_range) ||
+    y_range == 0
+  ) {
+    
+    y_range <- 1
+  }
+  
+  
+  # Position the FDR label and comparison line
+  bracket_tip <- y_top_base + 0.055 * y_range
+  bracket_y <- y_top_base + 0.10 * y_range
+  p_y <- y_top_base + 0.18 * y_range
+  
+  # Final y-axis limits
+  y_lower <- y_bottom_base - 0.08 * y_range
+  y_upper <- y_top_base + 0.26 * y_range
+  
+  
+  # ==========================================================
+  # Build the plot
+  # ==========================================================
+  
+  p <- ggplot(
+    data = subset_data_local,
+    aes(
+      x = spinalcord_leision,
+      y = .data[[metric_local]],
+      fill = spinalcord_leision
+    )
+  ) +
+    
+    # Reference line at Z = 0
+    geom_hline(
+      yintercept = 0,
+      linewidth = 0.30,
+      linetype = "dashed",
+      color = "#BDBDBD"
+    ) +
+    
+    # Violin plot
+    geom_violin(
+      width = 0.80,
+      trim = TRUE,
+      scale = "width",
+      linewidth = 0.42,
+      color = "black",
+      alpha = 0.72
+    ) +
+    
+    # Inset boxplot
+    geom_boxplot(
+      width = 0.13,
+      linewidth = 0.38,
+      outlier.shape = NA,
+      color = "black",
+      fill = "white",
+      alpha = 0.95
+    ) +
+    
+    # --------------------------------------------------------
+  # Split x-axis labels across two lines.
+  # --------------------------------------------------------
+  
+  scale_x_discrete(
+    labels = c(
+      "No lesion" = "No\nlesion",
+      "With lesion" = "With\nlesion"
+    )
+  ) +
+    
+    # Color palette
+    scale_fill_manual(
+      values = nature_colors,
+      guide = "none"
+    ) +
+    
+    # Comparison line between the two groups
+    annotate(
+      "segment",
+      x = 1,
+      xend = 2,
+      y = bracket_y,
+      yend = bracket_y,
+      linewidth = 0.38,
+      color = "black"
+    ) +
+    
+    annotate(
+      "segment",
+      x = 1,
+      xend = 1,
+      y = bracket_tip,
+      yend = bracket_y,
+      linewidth = 0.38,
+      color = "black"
+    ) +
+    
+    annotate(
+      "segment",
+      x = 2,
+      xend = 2,
+      y = bracket_tip,
+      yend = bracket_y,
+      linewidth = 0.38,
+      color = "black"
+    ) +
+    
+    # pFDR
+    annotate(
+      "text",
+      x = 1.5,
+      y = p_y,
+      label = p_label,
+      size = 2.8,
+      color = "black"
+    ) +
+    
+    scale_y_continuous(
+      expand = expansion(
+        mult = c(
+          0,
+          0
+        )
+      )
+    ) +
+    
+    coord_cartesian(
+      ylim = c(
+        y_lower,
+        y_upper
+      ),
+      clip = "off"
+    ) +
+    
+    labs(
+      title = display_name,
+      x = NULL,
+      y = "Z score"
+    ) +
+    
+    theme_classic(
+      base_size = 8
+    ) +
+    
+    theme(
+      
+      plot.title = element_text(
+        size = 8.5,
+        face = "bold",
+        hjust = 0.5,
+        color = "black",
+        margin = margin(
+          b = 3
+        )
+      ),
+      
+      axis.title.x = element_blank(),
+      
+      axis.title.y = element_text(
+        size = 7.2,
+        face = "plain",
+        color = "black",
+        margin = margin(
+          r = 2
+        )
+      ),
+      
+      # ------------------------------------------------------
+      # Use larger, two-line x-axis labels.
+      # ------------------------------------------------------
+      
+      axis.text.x = element_text(
+        size = 7.5,
+        color = "black",
+        angle = 0,
+        hjust = 0.5,
+        vjust = 1,
+        lineheight = 0.90,
+        margin = margin(
+          t = 2
+        )
+      ),
+      
+      axis.text.y = element_text(
+        size = 7.0,
+        color = "black"
+      ),
+      
+      axis.line = element_line(
+        color = "black",
+        linewidth = 0.38
+      ),
+      
+      axis.ticks = element_line(
+        color = "black",
+        linewidth = 0.32
+      ),
+      
+      axis.ticks.length = unit(
+        0.9,
+        "mm"
+      ),
+      
+      panel.grid.major = element_blank(),
+      
+      panel.grid.minor = element_blank(),
+      
+      panel.background = element_rect(
+        fill = "white",
+        color = NA
+      ),
+      
+      plot.background = element_rect(
+        fill = "white",
+        color = NA
+      ),
+      
+      legend.position = "none",
+      
+      plot.margin = margin(
+        3,
+        3,
+        3,
+        3
+      )
+    )
+  
+  return(p)
+}
+
+
+# ============================================================
+# 18. Create all individual metric plots
+# ============================================================
+
+plots <- list()
+
+for (result_name in names(results)) {
+  
+  result <- results[[result_name]]
+  
+  diagnosis <- result$diagnosis
+  metric <- result$metric
+  
+  fdr_p <- summary_table %>%
+    filter(
+      Diagnosis == diagnosis,
+      Metric == metric
+    ) %>%
+    pull(
+      P_FDR_raw
+    )
+  
+  if (length(fdr_p) == 1) {
+    
+    plots[[result_name]] <- create_violin_plot(
+      result = result,
+      fdr_p = fdr_p
+    )
+  }
+}
+
+
+# ============================================================
+# 19. Create a 12-panel layout for each diagnosis
+# ============================================================
+
+disease_grobs <- list()
+
+for (diagnosis in diagnoses) {
+  
+  disease_plots <- list()
+  
+  for (metric in metrics) {
+    
+    plot_name <- paste(
+      diagnosis,
+      metric,
+      sep = "__"
+    )
+    
+    if (plot_name %in% names(plots)) {
+      
+      disease_plots[[length(disease_plots) + 1]] <- plots[[plot_name]]
+    }
+  }
+  
+  
+  if (length(disease_plots) > 0) {
+    
+    # Main plot area for the 12 metrics
+    panel_body <- arrangeGrob(
+      grobs = disease_plots,
+      ncol = 3,
+      nrow = 4
+    )
+    
+    
+    # Diagnosis title
+    disease_header <- grobTree(
+      
+      rectGrob(
+        gp = gpar(
+          fill = "#F2F2F2",
+          col = NA
+        )
+      ),
+      
+      textGrob(
+        diagnosis,
+        gp = gpar(
+          fontsize = 12,
+          fontface = "bold",
+          col = "black"
+        )
+      )
+    )
+    
+    
+    # Title and panels
+    disease_content <- arrangeGrob(
+      disease_header,
+      panel_body,
+      ncol = 1,
+      heights = unit.c(
+        unit(
+          8,
+          "mm"
+        ),
+        unit(
+          1,
+          "null"
+        )
+      )
+    )
+    
+    
+    # Outer border
+    disease_block <- grobTree(
+      
+      disease_content,
+      
+      rectGrob(
+        x = 0.5,
+        y = 0.5,
+        width = unit(
+          1,
+          "npc"
+        ) - unit(
+          1,
+          "mm"
+        ),
+        height = unit(
+          1,
+          "npc"
+        ) - unit(
+          1,
+          "mm"
+        ),
+        gp = gpar(
+          fill = NA,
+          col = "#AFAFAF",
+          lwd = 0.8
+        )
+      )
+    )
+    
+    
+    disease_grobs[[diagnosis]] <- disease_block
+    
+    
+    # ========================================================
+    # Save a JPG for each diagnosis
+    # ========================================================
+    
+    disease_jpg <- file.path(
+      output_dir,
+      paste0(
+        "Spinal_Lesion_",
+        diagnosis,
+        "_12_Zscore_Violin_pFDR.jpg"
+      )
+    )
+    
+    ggsave(
+      filename = disease_jpg,
+      plot = disease_block,
+      width = 95,
+      height = 200,
+      units = "mm",
+      dpi = 900,
+      bg = "white"
+    )
+    
+    
+    # ========================================================
+    # Save a PDF for each diagnosis
+    # ========================================================
+    
+    disease_pdf <- file.path(
+      output_dir,
+      paste0(
+        "Spinal_Lesion_",
+        diagnosis,
+        "_12_Zscore_Violin_pFDR.pdf"
+      )
+    )
+    
+    ggsave(
+      filename = disease_pdf,
+      plot = disease_block,
+      width = 95,
+      height = 200,
+      units = "mm",
+      bg = "white"
+    )
+    
+    cat(
+      "\n",
+      diagnosis,
+      " figure saved.\n",
+      sep = ""
+    )
+  }
+}
+
+
+# ============================================================
+# 20. Combine the three diagnoses in an A4 layout
+#
+# 297 × 210 mm
+# ============================================================
+
+if (
+  all(
+    diagnoses %in% names(disease_grobs)
+  )
+) {
+  
+  a4_inner <- arrangeGrob(
+    
+    disease_grobs[["MS"]],
+    
+    nullGrob(),
+    
+    disease_grobs[["NMOSD"]],
+    
+    nullGrob(),
+    
+    disease_grobs[["MOGAD"]],
+    
+    ncol = 5,
+    
+    widths = unit.c(
+      unit(
+        1,
+        "null"
+      ),
+      unit(
+        5,
+        "mm"
+      ),
+      unit(
+        1,
+        "null"
+      ),
+      unit(
+        5,
+        "mm"
+      ),
+      unit(
+        1,
+        "null"
+      )
+    )
+  )
+  
+  
+  a4_plot <- arrangeGrob(
+    
+    nullGrob(),
+    
+    a4_inner,
+    
+    nullGrob(),
+    
+    ncol = 1,
+    
+    heights = unit.c(
+      unit(
+        3,
+        "mm"
+      ),
+      unit(
+        1,
+        "null"
+      ),
+      unit(
+        3,
+        "mm"
+      )
+    )
+  )
+  
+  
+  # ==========================================================
+  # A4 JPG
+  # ==========================================================
+  
+  a4_jpg_path <- file.path(
+    output_dir,
+    paste0(
+      "Spinal_Lesion_MS_NMOSD_MOGAD_",
+      "Zscore_Violin_pFDR_A4.jpg"
+    )
+  )
+  
+  ggsave(
+    filename = a4_jpg_path,
+    plot = a4_plot,
+    width = 297,
+    height = 210,
+    units = "mm",
+    dpi = 600,
+    bg = "white"
+  )
+  
+  
+  # ==========================================================
+  # A4 PDF
+  # ==========================================================
+  
+  a4_pdf_path <- file.path(
+    output_dir,
+    paste0(
+      "Spinal_Lesion_MS_NMOSD_MOGAD_",
+      "Zscore_Violin_pFDR_A4.pdf"
+    )
+  )
+  
+  ggsave(
+    filename = a4_pdf_path,
+    plot = a4_plot,
+    width = 297,
+    height = 210,
+    units = "mm",
+    bg = "white"
+  )
+  
+  
+  # On-screen preview
+  grid.newpage()
+  grid.draw(a4_plot)
+  
+  cat(
+    "\nCombined A4 figure saved:\n"
+  )
+  
+  cat(
+    a4_jpg_path,
+    "\n"
+  )
+  
+  cat(
+    a4_pdf_path,
+    "\n"
+  )
+  
+} else {
+  
+  cat(
+    "\nWarning: A figure could not be generated for at least one of MS, NMOSD, or MOGAD.\n"
+  )
+}
+
+
+# ============================================================
+# 21. Save statistical results to Excel
+# ============================================================
+
+excel_path <- file.path(
+  output_dir,
+  "Spinal_Lesion_12_Zscore_pFDR_Results.xlsx"
+)
+
+write.xlsx(
+  list(
+    
+    All_Results = summary_table,
+    
+    MS = summary_table %>%
+      filter(
+        Diagnosis == "MS"
+      ),
+    
+    NMOSD = summary_table %>%
+      filter(
+        Diagnosis == "NMOSD"
+      ),
+    
+    MOGAD = summary_table %>%
+      filter(
+        Diagnosis == "MOGAD"
+      )
+  ),
+  
+  file = excel_path,
+  
+  overwrite = TRUE
+)
+
+cat(
+  "\nExcel results saved:\n",
+  excel_path,
+  "\n"
+)
+
+
+# ============================================================
+# 22. Save detailed results to a text file
+# ============================================================
+
+txt_path <- file.path(
+  output_dir,
+  "Spinal_Lesion_12_Zscore_pFDR_Detailed_Results.txt"
+)
+
+sink(txt_path)
+
+cat(
+  "Spinal Cord Lesion Analysis\n"
+)
+
+cat(
+  "MS, NMOSD and MOGAD\n"
+)
+
+cat(
+  "12 spinal cord Z-score measures\n"
+)
+
+cat(
+  paste0(
+    "Benjamini-Hochberg FDR correction was performed ",
+    "separately within each diagnostic group.\n"
+  )
+)
+
+cat(
+  "============================================================\n\n"
+)
+
+
+for (result_name in names(results)) {
+  
+  result <- results[[result_name]]
+  
+  current_summary <- summary_table %>%
+    filter(
+      Diagnosis == result$diagnosis,
+      Metric == result$metric
+    )
+  
+  cat(
+    "Diagnosis: ",
+    result$diagnosis,
+    "\n",
+    sep = ""
+  )
+  
+  cat(
+    "Metric: ",
+    result$metric,
+    "\n",
+    sep = ""
+  )
+  
+  cat(
+    "Display name: ",
+    current_summary$Display_Name[1],
+    "\n",
+    sep = ""
+  )
+  
+  cat(
+    "Test method: ",
+    result$test_method,
+    "\n",
+    sep = ""
+  )
+  
+  
+  if (
+    result$p_value_raw < 0.001
+  ) {
+    
+    cat(
+      "Raw P-value: < 0.001\n"
+    )
+    
+  } else {
+    
+    cat(
+      "Raw P-value: ",
+      sprintf(
+        "%.3f",
+        result$p_value_raw
+      ),
+      "\n",
+      sep = ""
+    )
+  }
+  
+  
+  current_fdr <- current_summary$P_FDR_raw[1]
+  
+  if (
+    current_fdr < 0.001
+  ) {
+    
+    cat(
+      "pFDR: < 0.001\n"
+    )
+    
+  } else {
+    
+    cat(
+      "pFDR: ",
+      sprintf(
+        "%.3f",
+        current_fdr
+      ),
+      "\n",
+      sep = ""
+    )
+  }
+  
+  
+  cat(
+    "FDR significant: ",
+    current_summary$FDR_Significant[1],
+    "\n",
+    sep = ""
+  )
+  
+  
+  if (
+    result$is_parametric
+  ) {
+    
+    cat(
+      "Descriptive statistics: Mean ± SD\n"
+    )
+    
+  } else {
+    
+    cat(
+      "Descriptive statistics: Median [IQR]\n"
+    )
+  }
+  
+  
+  print(
+    result$desc_stats
+  )
+  
+  cat(
+    "\n------------------------------------------------------------\n\n"
+  )
+}
+
+sink()
+
+cat(
+  "\nText results saved:\n",
+  txt_path,
+  "\n"
+)
+
+
+# ============================================================
+# 23. Report results with FDR-adjusted p < 0.05
+# ============================================================
+
+significant_results <- summary_table %>%
+  filter(
+    P_FDR_raw < 0.05
+  )
+
+cat(
+  "\n\n==================================================\n"
+)
+
+cat(
+  "Significant results with FDR-adjusted p < 0.05:\n"
+)
+
+cat(
+  "==================================================\n"
+)
+
+if (
+  nrow(significant_results) > 0
+) {
+  
+  print(
+    significant_results %>%
+      select(
+        Diagnosis,
+        Display_Name,
+        Test_Method,
+        P_Value,
+        P_FDR,
+        With_Lesion_N,
+        No_Lesion_N
+      )
+  )
+  
+} else {
+  
+  cat(
+    "No metrics were significant after FDR adjustment.\n"
+  )
+}
+
+
+# ============================================================
+# 24. Finish
+# ============================================================
+
+cat(
+  "\n\n============================================================\n"
+)
+
+cat(
+  "Analysis complete.\n\n"
+)
+
+cat(
+  "Diagnoses: MS, NMOSD, MOGAD\n"
+)
+
+cat(
+  "Metrics: 12 Z-score measures\n"
+)
+
+cat(
+  "Comparison: No lesion vs With lesion\n"
+)
+
+cat(
+  "FDR: Benjamini-Hochberg adjustment across 12 metrics within each diagnosis\n"
+)
+
+cat(
+  "Plots: Violin plots with boxplots\n"
+)
+
+cat(
+  "X-axis: Two-line labels at 7.5 pt\n"
+)
+
+cat(
+  "Individual diagnosis JPG: 900 dpi\n"
+)
+
+cat(
+  "Combined A4 JPG: 600 dpi\n"
+)
+
+cat(
+  "Output directory:\n",
+  output_dir,
+  "\n"
+)
+
+cat(
+  "============================================================\n"
+)
