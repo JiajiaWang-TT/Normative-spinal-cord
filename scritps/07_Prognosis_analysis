@@ -1,1 +1,3089 @@
+ 
+# ============================================================
+#  Repeated stratified K-fold internal cross-validation
+#  Baseline model vs Elastic-net-selected model
+#  Added: full-cohort apparent KM curve, HR/95%CI/P, main-text 1x3 NMOSD figure, and all-task summary table; OOF predictions retained only as internal-CV diagnostics
+#  TIFF only; no PDF/PNG output
+#  Follow-up time is converted to years for Cox/KM analyses.
+# ============================================================
+#
+#  Analysis purpose:
+#  Evaluate whether elastic-net-selected upper cervical spinal cord metrics
+#  provide incremental prognostic value beyond Age + Sex + EDSS for
+#  NMOSD/MS outcomes.
+#
+#  Baseline model:
+#  Age + Sex + EDSS
+#
+#  Elastic-net-selected model:
+#  Age + Sex + EDSS + elastic net-selected spinal cord predictors, alpha = 0.5
+#
+#  Key validation design:
+#  1. Repeated stratified K-fold internal cross-validation.
+#  2. Elastic net variable selection is performed within each training fold only.
+#  3. Validation fold is not used for variable selection or cutoff determination.
+#  4. Out-of-fold predictions are saved at individual level.
+#  5. OOF predictions are retained as diagnostic internal-CV outputs, but KM curves are not based on OOF grouping in this version.
+#  6. Full-cohort apparent KM curves are generated from final models fit in the complete task cohort.
+#  7. Apparent Cox P values and log-rank p values are reported as nominal P values; no FDR correction is applied in this version.
+#
+# ============================================================
 
+# ============================================================
+# 0. Clear environment and load packages
+# ============================================================
+
+rm(list = ls())
+
+required_packages <- c(
+  "openxlsx",
+  "readxl",
+  "dplyr",
+  "survival",
+  "writexl",
+  "ggplot2",
+  "tidyr",
+  "patchwork",
+  "scales",
+  "glmnet"
+)
+
+for (pkg in required_packages) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg)
+  }
+}
+
+library(openxlsx)
+library(readxl)
+library(dplyr)
+library(survival)
+library(writexl)
+library(ggplot2)
+library(tidyr)
+library(patchwork)
+library(scales)
+library(glmnet)
+
+# ============================================================
+# 1. Analysis settings
+# ============================================================
+
+analysis_settings <- list(
+  n_repeats = 100,
+  k_folds = 3,
+  min_total_n = 20,
+  min_total_events = 5,
+  min_train_events = 5,
+  min_valid_events = 2,
+  min_train_nonevents = 5,
+  min_valid_nonevents = 2,
+  standardize_continuous_predictors = TRUE,
+  seed = 20260429,
+  plot_dpi = 600,
+  nature_main_width_cm = 18,
+  nature_main_height_cm = 14,
+  main_text_width_cm = 30,
+  main_text_height_cm = 8,
+  elastic_net_alpha = 0.5,
+  elastic_net_nfolds = 5,
+  elastic_net_lambda_choice = "lambda.1se",
+  candidate_metric_vars_manual = c(
+    "APD1_Zscore",
+    "APD2_Zscore",
+    "APD3_Zscore",
+    "APD_Zscore",
+    "CSA1_Zscore",
+    "CSA2_Zscore",
+    "CSA3_Zscore",
+    "MUCCA_Zscore",
+    "RLD1_Zscore",
+    "RLD2_Zscore",
+    "RLD3_Zscore",
+    "RLD_Zscore"
+  )
+)
+
+set.seed(analysis_settings$seed)
+
+# ============================================================
+# 2. Path settings
+# ============================================================
+
+in_dir <- "data"
+in_file <- file.path(in_dir, "matched_result_all_three.xlsx")
+
+out_dir <- file.path("results", "prognosis")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+plot_dir <- file.path(out_dir, "plots")
+nature_plot_dir <- file.path(out_dir, "Nature_style_main_figure")
+apparent_km_dir <- file.path(out_dir, "Full_cohort_apparent_KM")
+main_text_dir <- file.path(out_dir, "Main_text_figure")
+main_text_table_dir <- file.path(out_dir, "Main_text_table")
+
+dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(nature_plot_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(apparent_km_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(main_text_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(main_text_table_dir, recursive = TRUE, showWarnings = FALSE)
+
+# ============================================================
+# 3. Read data
+# ============================================================
+
+cat("\nReading the input data file:\n")
+cat(in_file, "\n")
+
+if (!file.exists(in_file)) {
+  stop(paste0("Input file not found. Check the path:\n", in_file))
+}
+
+tmp_xlsx <- file.path(tempdir(), "matched_result_temp.xlsx")
+copy_ok <- file.copy(from = in_file, to = tmp_xlsx, overwrite = TRUE)
+
+if (!copy_ok) {
+  stop("Could not copy the file to the temporary path. Check whether Excel or another program has it open.")
+}
+
+data_all <- tryCatch(
+  {
+    openxlsx::read.xlsx(tmp_xlsx)
+  },
+  error = function(e1) {
+    cat("\nopenxlsx::read.xlsx failed. Trying readxl::read_excel.\n")
+    cat("openxlsx error:\n")
+    cat(conditionMessage(e1), "\n")
+    as.data.frame(readxl::read_excel(tmp_xlsx, sheet = 1))
+  }
+)
+
+cat("\nData loaded.\n")
+cat("Sample size: ", nrow(data_all), "\n")
+cat("Number of variables: ", ncol(data_all), "\n")
+
+names(data_all) <- trimws(names(data_all))
+empty_colnames <- which(is.na(names(data_all)) | names(data_all) == "")
+
+if (length(empty_colnames) > 0) {
+  cat("\nBlank column names were detected and renamed:\n")
+  print(empty_colnames)
+  names(data_all)[empty_colnames] <- paste0("blank_column_", empty_colnames)
+}
+
+names(data_all) <- make.unique(names(data_all), sep = "_dup")
+
+cat("\nUpdated variable names:\n")
+print(names(data_all))
+
+if ("Diagnosis" %in% names(data_all)) {
+  cat("\nDiagnosis distribution:\n")
+  print(table(data_all$Diagnosis, useNA = "ifany"))
+} else {
+  stop("The Diagnosis column is missing. Check the column names.")
+}
+
+# ============================================================
+# 4. Variables and tasks
+# ============================================================
+
+age_var <- "Age"
+sex_var <- "Sex"
+edss_var <- "EDSS"
+preferred_time_var <- "Followup_time_month"
+manual_time_var <- NULL
+manual_time_unit <- "month"
+
+base_model_vars <- c(age_var, sex_var, edss_var)
+candidate_metric_vars <- character(0)
+spine_added_model_vars <- base_model_vars
+continuous_model_vars <- setdiff(base_model_vars, sex_var)
+
+analysis_tasks <- list(
+  list(
+    Task_ID = "NMOSD_EDSS_Progress",
+    Task_label = "NMOSD: EDSS progression",
+    Diagnosis_values = c("AQP4Pos_NMOSD", "NMOSD"),
+    Event_var = "EDSS_Progress"
+  ),
+  list(
+    Task_ID = "MS_EDSS_Progress",
+    Task_label = "MS: EDSS progression",
+    Diagnosis_values = c("MS"),
+    Event_var = "EDSS_Progress"
+  ),
+  list(
+    Task_ID = "MOGAD_EDSS_Progress",
+    Task_label = "MOGAD: EDSS progression",
+    Diagnosis_values = c("MOGAD"),
+    Event_var = "EDSS_Progress"
+  ),
+  list(
+    Task_ID = "MS_SPMS_conversion",
+    Task_label = "MS: SPMS conversion",
+    Diagnosis_values = c("MS"),
+    Event_var = "SPMS_conversion"
+  )
+)
+
+# ============================================================
+# 5. Utility functions
+# ============================================================
+
+bt <- function(x) {
+  x <- as.character(x)
+  x <- trimws(x)
+  if (length(x) != 1 || is.na(x) || x == "") {
+    stop("An empty variable name was found. Check time_var, event_var, and the model variable list.")
+  }
+  x <- gsub("`", "", x)
+  paste0("`", x, "`")
+}
+
+make_cox_formula <- function(time_var, event_var, vars) {
+  time_var <- trimws(as.character(time_var))
+  event_var <- trimws(as.character(event_var))
+  vars <- trimws(as.character(vars))
+  vars <- vars[!is.na(vars) & vars != ""]
+  if (length(vars) == 0) stop("Cannot build the Cox formula because the model variable list is empty.")
+  formula_text <- paste0(
+    "Surv(", bt(time_var), ", ", bt(event_var), ") ~ ",
+    paste(vapply(vars, bt, character(1)), collapse = " + ")
+  )
+  as.formula(formula_text)
+}
+
+convert_event_to_binary <- function(x) {
+  if (is.logical(x)) return(as.numeric(x))
+  if (is.numeric(x)) return(as.numeric(x))
+  x_chr <- trimws(tolower(as.character(x)))
+  out <- rep(NA_real_, length(x_chr))
+  positive_values <- c(
+    "1", "yes", "y", "true", "progress", "progressed", "progression",
+    "conversion", "converted", "spms", "event", "\u53d1\u751f", "\u662f"
+  )
+  negative_values <- c(
+    "0", "no", "n", "false", "stable", "nonprogression",
+    "non-progression", "no progression", "not converted", "nonevent",
+    "non-event", "\u672a\u53d1\u751f", "\u5426"
+  )
+  out[x_chr %in% positive_values] <- 1
+  out[x_chr %in% negative_values] <- 0
+  out
+}
+
+format_p <- function(p) {
+  if (is.na(p)) {
+    "NA"
+  } else if (p < 0.001) {
+    "<0.001"
+  } else {
+    sprintf("%.3f", p)
+  }
+}
+
+safe_percent <- function(x, accuracy = 0.1) {
+  ifelse(is.na(x), "NA", scales::percent(x, accuracy = accuracy))
+}
+
+safe_filename <- function(x) {
+  x <- gsub("[^A-Za-z0-9_]+", "_", x)
+  x <- gsub("_+", "_", x)
+  x <- gsub("^_|_$", "", x)
+  x
+}
+
+collapse_selected_vars <- function(x) {
+  x <- unique(trimws(as.character(x)))
+  x <- x[!is.na(x) & x != ""]
+  if (length(x) == 0) return("None selected")
+  paste(x, collapse = "; ")
+}
+
+check_empty_variable_names <- function(var_vector, vector_name) {
+  var_vector <- as.character(var_vector)
+  bad_index <- which(is.na(var_vector) | trimws(var_vector) == "")
+  if (length(bad_index) > 0) {
+    stop(paste0(vector_name, " contains empty variable names at positions: ", paste(bad_index, collapse = ", ")))
+  }
+}
+
+is_numeric_like_column <- function(x) {
+  if (is.logical(x)) return(FALSE)
+  x_num <- suppressWarnings(as.numeric(x))
+  n_nonmissing <- sum(!is.na(x_num))
+  n_unique <- length(unique(x_num[!is.na(x_num)]))
+  if (n_nonmissing < 5 || n_unique < 2) return(FALSE)
+  TRUE
+}
+
+resolve_candidate_metric_vars <- function(data, base_model_vars, time_var, event_vars, extra_exclude_vars = character(0)) {
+  candidate_vars <- analysis_settings$candidate_metric_vars_manual
+  candidate_vars <- trimws(as.character(candidate_vars))
+  candidate_vars <- candidate_vars[!is.na(candidate_vars) & candidate_vars != ""]
+  candidate_vars <- unique(candidate_vars)
+  if (length(candidate_vars) == 0) {
+    stop("analysis_settings$candidate_metric_vars_manual is empty. Specify the spinal cord candidate variables.")
+  }
+  missing_candidate_vars <- setdiff(candidate_vars, names(data))
+  if (length(missing_candidate_vars) > 0) {
+    stop(paste0("The following spinal cord candidate variables were not found. Check the column names:\n", paste(missing_candidate_vars, collapse = ", ")))
+  }
+  exclude_vars <- unique(c(
+    "Diagnosis", base_model_vars, time_var, preferred_time_var, event_vars,
+    "Followup_relapse", "Followup_relapse_binary", extra_exclude_vars
+  ))
+  overlap_with_excluded <- intersect(candidate_vars, exclude_vars)
+  if (length(overlap_with_excluded) > 0) {
+    stop(paste0("The following spinal cord candidates also appear among the baseline, outcome, or follow-up variables:\n", paste(overlap_with_excluded, collapse = ", ")))
+  }
+  non_numeric_like_vars <- candidate_vars[
+    !vapply(candidate_vars, function(v) is_numeric_like_column(data[[v]]), logical(1))
+  ]
+  if (length(non_numeric_like_vars) > 0) {
+    stop(paste0("The following spinal cord candidates are not numeric, have too many missing values, or have insufficient variation:\n", paste(non_numeric_like_vars, collapse = ", ")))
+  }
+  cat("\nManually specified spinal cord candidates for elastic net:\n")
+  print(candidate_vars)
+  cat("Number of candidate variables: ", length(candidate_vars), "\n")
+  candidate_vars
+}
+
+is_valid_followup_time <- function(x) {
+  if (is.logical(x)) return(FALSE)
+  x_num <- suppressWarnings(as.numeric(x))
+  n_nonmissing <- sum(!is.na(x_num))
+  n_positive <- sum(!is.na(x_num) & x_num > 0)
+  n_unique <- length(unique(x_num[!is.na(x_num)]))
+  max_value <- suppressWarnings(max(x_num, na.rm = TRUE))
+  if (!is.finite(max_value)) return(FALSE)
+  if (n_nonmissing < 10) return(FALSE)
+  if (n_positive < 10) return(FALSE)
+  if (n_unique < 3) return(FALSE)
+  if (max_value <= 1) return(FALSE)
+  TRUE
+}
+
+resolve_followup_time <- function(data, preferred_time_var, manual_time_var = NULL, manual_time_unit = "month") {
+  cat("\n============================================================\n")
+  cat("Follow-up time variable check\n")
+  cat("============================================================\n")
+  cat("All follow-up times are converted to years for the Cox models and KM curves.\n")
+  
+  convert_to_years <- function(x, source_var_name = "", source_unit = NULL) {
+    x <- suppressWarnings(as.numeric(x))
+    
+    if (!is.null(source_unit)) {
+      source_unit <- tolower(trimws(as.character(source_unit)))
+      if (source_unit %in% c("month", "months", "mon", "m", "\u6708", "\u6708\u4efd")) {
+        return(x / 12)
+      }
+      if (source_unit %in% c("year", "years", "yr", "yrs", "y", "\u5e74")) {
+        return(x)
+      }
+      stop("manual_time_unit must be 'month' or 'year'.")
+    }
+    
+    # Infer the unit from the variable name.
+    # Use years if the name contains year or yr and does not contain month or mon.
+    # Otherwise treat the input as months and convert it to years.
+    if (grepl("year|yr", source_var_name, ignore.case = TRUE) &&
+        !grepl("month|mon", source_var_name, ignore.case = TRUE)) {
+      return(x)
+    }
+    
+    x / 12
+  }
+  
+  if (!is.null(manual_time_var)) {
+    manual_time_var <- trimws(as.character(manual_time_var))
+    if (manual_time_var == "") stop("manual_time_var is an empty string.")
+    if (!(manual_time_var %in% names(data))) {
+      stop(paste0("manual_time_var = ", manual_time_var, " was not found in the data. Check the column name."))
+    }
+    
+    x_raw <- suppressWarnings(as.numeric(data[[manual_time_var]]))
+    if (!is_valid_followup_time(x_raw)) {
+      stop(paste0("The manually specified follow-up variable ", manual_time_var, " does not contain valid numeric follow-up times."))
+    }
+    
+    data$Followup_time_year_numeric <- convert_to_years(
+      x = x_raw,
+      source_var_name = manual_time_var,
+      source_unit = manual_time_unit
+    )
+    
+    cat("\nUsing the manually specified follow-up variable: ", manual_time_var, "\n")
+    cat("Original unit: ", manual_time_unit, "; converted to years.\n")
+    print(summary(data$Followup_time_year_numeric))
+    return(data)
+  }
+  
+  if (preferred_time_var %in% names(data)) {
+    cat("\nChecking the preferred variable: ", preferred_time_var, "\n")
+    print(summary(data[[preferred_time_var]]))
+    
+    if (is_valid_followup_time(data[[preferred_time_var]])) {
+      x_raw <- suppressWarnings(as.numeric(data[[preferred_time_var]]))
+      
+      data$Followup_time_year_numeric <- convert_to_years(
+        x = x_raw,
+        source_var_name = preferred_time_var,
+        source_unit = NULL
+      )
+      
+      cat("\nUsing preferred_time_var for follow-up time: ", preferred_time_var, "\n")
+      cat("Converted to years.\n")
+      print(summary(data$Followup_time_year_numeric))
+      return(data)
+    }
+  }
+  
+  candidate_names <- grep(
+    pattern = "follow|time|month|year|yr|duration|survival|\u968f\u8bbf|\u6708\u4efd|\u65f6\u95f4",
+    x = names(data), value = TRUE, ignore.case = TRUE
+  )
+  exclude_pattern <- paste(c("progress", "conversion", "spms", "edss", "diagnosis", "disease", "event", "status", "sex", "age", "zscore"), collapse = "|")
+  candidate_names <- candidate_names[!grepl(exclude_pattern, candidate_names, ignore.case = TRUE)]
+  
+  cat("\nAutomatically detected follow-up time candidates:\n")
+  print(candidate_names)
+  
+  if (length(candidate_names) == 0) {
+    stop("No plausible follow-up time variable was found. Specify manual_time_var.")
+  }
+  
+  candidate_summary <- data.frame()
+  for (v in candidate_names) {
+    x_num <- suppressWarnings(as.numeric(data[[v]]))
+    candidate_summary <- bind_rows(
+      candidate_summary,
+      data.frame(
+        Variable = v,
+        Class = paste(class(data[[v]]), collapse = ", "),
+        N_nonmissing = sum(!is.na(x_num)),
+        N_positive = sum(!is.na(x_num) & x_num > 0),
+        N_unique = length(unique(x_num[!is.na(x_num)])),
+        Min = suppressWarnings(min(x_num, na.rm = TRUE)),
+        Median = suppressWarnings(median(x_num, na.rm = TRUE)),
+        Max = suppressWarnings(max(x_num, na.rm = TRUE)),
+        Is_valid = is_valid_followup_time(data[[v]]),
+        stringsAsFactors = FALSE
+      )
+    )
+  }
+  
+  cat("\nOverview of candidate follow-up time variables:\n")
+  print(candidate_summary)
+  
+  valid_candidates <- candidate_summary %>% filter(Is_valid == TRUE)
+  
+  if (nrow(valid_candidates) == 1) {
+    selected_var <- valid_candidates$Variable[1]
+    x_raw <- suppressWarnings(as.numeric(data[[selected_var]]))
+    
+    data$Followup_time_year_numeric <- convert_to_years(
+      x = x_raw,
+      source_var_name = selected_var,
+      source_unit = NULL
+    )
+    
+    cat("\nAutomatically selected follow-up time variable: ", selected_var, "\n")
+    cat("Converted to years.\n")
+    print(summary(data$Followup_time_year_numeric))
+    return(data)
+  }
+  
+  if (nrow(valid_candidates) > 1) {
+    stop(paste0("Multiple possible follow-up time variables were found. Specify manual_time_var:\n", paste(valid_candidates$Variable, collapse = ", ")))
+  }
+  
+  stop("No valid numeric follow-up time variable was found. Specify manual_time_var.")
+}
+
+fit_cox_safe <- function(formula, data) {
+  warn_msg <- NULL
+  fit <- tryCatch(
+    withCallingHandlers(
+      survival::coxph(
+        formula, data = data, ties = "efron", x = TRUE, y = TRUE,
+        control = survival::coxph.control(iter.max = 50)
+      ),
+      warning = function(w) {
+        warn_msg <<- c(warn_msg, conditionMessage(w))
+        invokeRestart("muffleWarning")
+      }
+    ),
+    error = function(e) e
+  )
+  if (inherits(fit, "error")) {
+    list(model = NULL, warning = NA_character_, error = conditionMessage(fit))
+  } else {
+    list(
+      model = fit,
+      warning = ifelse(length(warn_msg) == 0, NA_character_, paste(unique(warn_msg), collapse = " | ")),
+      error = NA_character_
+    )
+  }
+}
+
+standardize_train_valid <- function(train_data, valid_data, vars) {
+  scale_info <- data.frame(Variable = vars, Mean_train = NA_real_, SD_train = NA_real_, stringsAsFactors = FALSE)
+  for (v in vars) {
+    mu <- mean(train_data[[v]], na.rm = TRUE)
+    sdv <- sd(train_data[[v]], na.rm = TRUE)
+    scale_info[scale_info$Variable == v, "Mean_train"] <- mu
+    scale_info[scale_info$Variable == v, "SD_train"] <- sdv
+    if (is.na(sdv) || sdv == 0) {
+      train_data[[v]] <- 0
+      valid_data[[v]] <- 0
+    } else {
+      train_data[[v]] <- (train_data[[v]] - mu) / sdv
+      valid_data[[v]] <- (valid_data[[v]] - mu) / sdv
+    }
+  }
+  list(train_data = train_data, valid_data = valid_data, scale_info = scale_info)
+}
+
+make_stratified_folds <- function(data, event_var, k_folds) {
+  fold_id <- rep(NA_integer_, nrow(data))
+  for (event_value in c(0, 1)) {
+    idx <- which(data[[event_var]] == event_value)
+    idx <- sample(idx, length(idx), replace = FALSE)
+    fold_assign <- rep(seq_len(k_folds), length.out = length(idx))
+    fold_assign <- sample(fold_assign, length(fold_assign), replace = FALSE)
+    fold_id[idx] <- fold_assign
+  }
+  fold_id
+}
+
+calc_cindex_safe <- function(data, time_var, event_var, score_var) {
+  out <- data.frame(C_index = NA_real_, C_index_SE = NA_real_, C_index_error = NA_character_, stringsAsFactors = FALSE)
+  tmp <- data %>%
+    dplyr::select(all_of(c(time_var, event_var, score_var))) %>%
+    filter(complete.cases(.), .data[[time_var]] > 0, .data[[event_var]] %in% c(0, 1), !is.na(.data[[score_var]]))
+  if (nrow(tmp) < 5) {
+    out$C_index_error <- "Too few observations"
+    return(out)
+  }
+  if (sum(tmp[[event_var]] == 1) < 1 || sum(tmp[[event_var]] == 0) < 1) {
+    out$C_index_error <- "Need both events and non-events"
+    return(out)
+  }
+  if (length(unique(tmp[[score_var]])) < 2) {
+    out$C_index_error <- "Risk score has <2 unique values"
+    return(out)
+  }
+  formula_text <- paste0("Surv(", bt(time_var), ", ", bt(event_var), ") ~ ", bt(score_var))
+  res <- tryCatch(
+    survival::concordance(as.formula(formula_text), data = tmp, reverse = TRUE),
+    error = function(e) e
+  )
+  if (inherits(res, "error")) {
+    out$C_index_error <- conditionMessage(res)
+    return(out)
+  }
+  out$C_index <- as.numeric(res$concordance)
+  if (!is.null(res$var)) out$C_index_SE <- sqrt(as.numeric(res$var))
+  out
+}
+
+eval_km_in_validation <- function(valid_data, time_var, event_var, score_var, cutoff) {
+  out <- data.frame(
+    N_valid = nrow(valid_data), Cutoff_train = cutoff,
+    N_low = NA_integer_, N_high = NA_integer_,
+    Events_low = NA_integer_, Events_high = NA_integer_,
+    Event_rate_low = NA_real_, Event_rate_high = NA_real_,
+    Logrank_chisq = NA_real_, Logrank_p = NA_real_,
+    HR_high_vs_low = NA_real_, HR_95CI_lower = NA_real_, HR_95CI_upper = NA_real_, HR_p = NA_real_,
+    KM_error = NA_character_, stringsAsFactors = FALSE
+  )
+  tmp <- valid_data %>%
+    mutate(
+      Risk_group = ifelse(.data[[score_var]] > cutoff, "High risk", "Low risk"),
+      Risk_group = factor(Risk_group, levels = c("Low risk", "High risk"))
+    ) %>%
+    filter(!is.na(.data[[score_var]]), !is.na(.data[[time_var]]), !is.na(.data[[event_var]]),
+           .data[[time_var]] > 0, .data[[event_var]] %in% c(0, 1))
+  out$N_valid <- nrow(tmp)
+  out$N_low <- sum(tmp$Risk_group == "Low risk", na.rm = TRUE)
+  out$N_high <- sum(tmp$Risk_group == "High risk", na.rm = TRUE)
+  out$Events_low <- sum(tmp[[event_var]] == 1 & tmp$Risk_group == "Low risk", na.rm = TRUE)
+  out$Events_high <- sum(tmp[[event_var]] == 1 & tmp$Risk_group == "High risk", na.rm = TRUE)
+  out$Event_rate_low <- ifelse(out$N_low > 0, out$Events_low / out$N_low, NA_real_)
+  out$Event_rate_high <- ifelse(out$N_high > 0, out$Events_high / out$N_high, NA_real_)
+  if (length(unique(tmp$Risk_group)) < 2) {
+    out$KM_error <- "Only one risk group in validation"
+    return(out)
+  }
+  if (sum(tmp[[event_var]] == 1, na.rm = TRUE) < 1) {
+    out$KM_error <- "No events in validation"
+    return(out)
+  }
+  km_formula <- as.formula(paste0("Surv(", bt(time_var), ", ", bt(event_var), ") ~ Risk_group"))
+  logrank_fit <- tryCatch(survival::survdiff(km_formula, data = tmp), error = function(e) e)
+  if (inherits(logrank_fit, "error")) {
+    out$KM_error <- conditionMessage(logrank_fit)
+    return(out)
+  }
+  out$Logrank_chisq <- as.numeric(logrank_fit$chisq)
+  out$Logrank_p <- pchisq(logrank_fit$chisq, df = length(logrank_fit$n) - 1, lower.tail = FALSE)
+  group_cox <- tryCatch(survival::coxph(km_formula, data = tmp, ties = "efron"), error = function(e) e)
+  if (!inherits(group_cox, "error")) {
+    sm <- summary(group_cox)
+    out$HR_high_vs_low <- as.numeric(sm$coefficients[1, "exp(coef)"])
+    out$HR_p <- as.numeric(sm$coefficients[1, "Pr(>|z|)"])
+    out$HR_95CI_lower <- as.numeric(sm$conf.int[1, "lower .95"])
+    out$HR_95CI_upper <- as.numeric(sm$conf.int[1, "upper .95"])
+  } else {
+    out$KM_error <- paste0(ifelse(is.na(out$KM_error), "", paste0(out$KM_error, " | ")), "Group Cox failed: ", conditionMessage(group_cox))
+  }
+  out
+}
+
+compare_train_models <- function(base_model, spine_model) {
+  out <- data.frame(
+    Train_AIC_base = NA_real_, Train_AIC_spine_added = NA_real_, Train_delta_AIC_spine_minus_base = NA_real_,
+    Train_AIC_improved_by_spine = NA,
+    Train_logLik_base = NA_real_, Train_logLik_spine_added = NA_real_,
+    Train_LRT_chisq = NA_real_, Train_LRT_df = NA_real_, Train_LRT_p = NA_real_,
+    Train_LRT_chisq_positive = NA, Train_LRT_p_lt_0.05 = NA,
+    stringsAsFactors = FALSE
+  )
+  ll_base <- tryCatch(logLik(base_model), error = function(e) NA)
+  ll_spine <- tryCatch(logLik(spine_model), error = function(e) NA)
+  out$Train_AIC_base <- tryCatch(AIC(base_model), error = function(e) NA_real_)
+  out$Train_AIC_spine_added <- tryCatch(AIC(spine_model), error = function(e) NA_real_)
+  out$Train_delta_AIC_spine_minus_base <- out$Train_AIC_spine_added - out$Train_AIC_base
+  out$Train_AIC_improved_by_spine <- ifelse(is.na(out$Train_delta_AIC_spine_minus_base), NA, out$Train_delta_AIC_spine_minus_base < 0)
+  if (!any(is.na(ll_base)) && !any(is.na(ll_spine))) {
+    out$Train_logLik_base <- as.numeric(ll_base)
+    out$Train_logLik_spine_added <- as.numeric(ll_spine)
+    df_base <- attr(ll_base, "df")
+    df_spine <- attr(ll_spine, "df")
+    out$Train_LRT_chisq <- 2 * (out$Train_logLik_spine_added - out$Train_logLik_base)
+    out$Train_LRT_df <- df_spine - df_base
+    if (!is.na(out$Train_LRT_chisq) && !is.na(out$Train_LRT_df) && out$Train_LRT_df > 0) {
+      out$Train_LRT_p <- pchisq(out$Train_LRT_chisq, df = out$Train_LRT_df, lower.tail = FALSE)
+    }
+    out$Train_LRT_chisq_positive <- ifelse(is.na(out$Train_LRT_chisq), NA, out$Train_LRT_chisq > 0)
+    out$Train_LRT_p_lt_0.05 <- ifelse(is.na(out$Train_LRT_p), NA, out$Train_LRT_p < 0.05)
+  }
+  out
+}
+
+mean_na <- function(x) if (all(is.na(x))) NA_real_ else mean(x, na.rm = TRUE)
+sd_na <- function(x) if (sum(!is.na(x)) <= 1) NA_real_ else sd(x, na.rm = TRUE)
+median_na <- function(x) if (all(is.na(x))) NA_real_ else median(x, na.rm = TRUE)
+q25_na <- function(x) if (all(is.na(x))) NA_real_ else as.numeric(quantile(x, probs = 0.25, na.rm = TRUE))
+q75_na <- function(x) if (all(is.na(x))) NA_real_ else as.numeric(quantile(x, probs = 0.75, na.rm = TRUE))
+prop_true <- function(x) if (all(is.na(x))) NA_real_ else mean(x == TRUE, na.rm = TRUE)
+
+survfit_to_df <- function(fit) {
+  s <- summary(fit)
+  km_df <- data.frame(
+    time = s$time, surv = s$surv, n.risk = s$n.risk,
+    n.event = s$n.event, n.censor = s$n.censor,
+    strata = s$strata, stringsAsFactors = FALSE
+  )
+  baseline_rows <- data.frame(
+    time = 0, surv = 1,
+    n.risk = as.numeric(fit$strata), n.event = 0, n.censor = 0,
+    strata = names(fit$strata), stringsAsFactors = FALSE
+  )
+  bind_rows(baseline_rows, km_df) %>% arrange(strata, time)
+}
+
+screen_variables_elastic_net_cox <- function(train_data, time_var, event_var, candidate_vars,
+                                             alpha = 0.5, nfolds = 5, lambda_choice = "lambda.1se") {
+  out <- list(
+    selected_vars = character(0), candidate_vars_used = character(0), n_candidates_used = 0L,
+    lambda = NA_real_, note = NA_character_, coefficient_table = data.frame()
+  )
+  candidate_vars <- intersect(candidate_vars, names(train_data))
+  candidate_vars <- candidate_vars[!is.na(candidate_vars) & candidate_vars != ""]
+  if (length(candidate_vars) == 0) {
+    out$note <- "No candidate variables available"
+    return(out)
+  }
+  x_df <- train_data[, candidate_vars, drop = FALSE]
+  x_df[] <- lapply(x_df, function(z) suppressWarnings(as.numeric(z)))
+  y_time <- suppressWarnings(as.numeric(train_data[[time_var]]))
+  y_event <- suppressWarnings(as.numeric(train_data[[event_var]]))
+  keep_rows <- complete.cases(x_df) & !is.na(y_time) & y_time > 0 & !is.na(y_event) & y_event %in% c(0, 1)
+  x_df <- x_df[keep_rows, , drop = FALSE]
+  y_time <- y_time[keep_rows]
+  y_event <- y_event[keep_rows]
+  if (nrow(x_df) < 10 || sum(y_event == 1) < 3 || sum(y_event == 0) < 3) {
+    out$note <- "Too few observations/events for elastic net screening"
+    return(out)
+  }
+  x_mat <- as.matrix(x_df)
+  storage.mode(x_mat) <- "double"
+  x_sd <- apply(x_mat, 2, sd, na.rm = TRUE)
+  keep_cols <- is.finite(x_sd) & x_sd > 0
+  x_mat <- x_mat[, keep_cols, drop = FALSE]
+  candidate_vars_used <- colnames(x_mat)
+  if (ncol(x_mat) == 0) {
+    out$note <- "All candidate variables have zero variance in this training set"
+    return(out)
+  }
+  out$candidate_vars_used <- candidate_vars_used
+  out$n_candidates_used <- length(candidate_vars_used)
+  nfolds_inner <- min(as.integer(nfolds), nrow(x_mat), sum(y_event == 1), sum(y_event == 0))
+  if (is.na(nfolds_inner) || nfolds_inner < 3) {
+    out$note <- "Too few events/non-events for internal cv.glmnet"
+    return(out)
+  }
+  y_surv <- survival::Surv(y_time, y_event)
+  cv_fit <- tryCatch(
+    glmnet::cv.glmnet(
+      x = x_mat, y = y_surv, family = "cox", alpha = alpha,
+      nfolds = nfolds_inner, standardize = TRUE, type.measure = "deviance"
+    ),
+    error = function(e) e
+  )
+  if (inherits(cv_fit, "error")) {
+    out$note <- paste0("cv.glmnet failed: ", conditionMessage(cv_fit))
+    return(out)
+  }
+  lambda_use <- if (lambda_choice %in% names(cv_fit)) as.numeric(cv_fit[[lambda_choice]]) else as.numeric(cv_fit$lambda.1se)
+  beta <- tryCatch(as.matrix(coef(cv_fit, s = lambda_use)), error = function(e) e)
+  if (inherits(beta, "error")) {
+    out$note <- paste0("coef extraction failed: ", conditionMessage(beta))
+    return(out)
+  }
+  beta_vec <- as.numeric(beta[, 1])
+  names(beta_vec) <- rownames(beta)
+  coef_df <- data.frame(Variable = names(beta_vec), Coefficient = beta_vec, stringsAsFactors = FALSE) %>%
+    filter(Coefficient != 0) %>% arrange(desc(abs(Coefficient)))
+  selected_vars <- intersect(coef_df$Variable, candidate_vars_used)
+  out$selected_vars <- selected_vars
+  out$lambda <- lambda_use
+  out$coefficient_table <- coef_df
+  out$note <- ifelse(length(selected_vars) > 0, "Elastic net selected at least one candidate variable", "Elastic net selected no candidate variable; extended model equals baseline model")
+  out
+}
+
+# ============================================================
+# 6. Resolve follow-up time, relapse binary, and candidate variables
+# ============================================================
+
+check_empty_variable_names(base_model_vars, "base_model_vars")
+
+data_all <- resolve_followup_time(
+  data = data_all,
+  preferred_time_var = preferred_time_var,
+  manual_time_var = manual_time_var,
+  manual_time_unit = manual_time_unit
+)
+
+time_var <- "Followup_time_year_numeric"
+cat("\nFollow-up time variable for internal Cox cross-validation: ", time_var, " (unit: years)\n")
+print(summary(data_all[[time_var]]))
+
+# Relapse counts and follow-up relapse analyses are excluded.
+# Followup_relapse is not converted to Followup_relapse_binary.
+# The task list excludes Followup_relapse_binary.
+
+task_event_vars <- unique(unlist(lapply(analysis_tasks, function(x) x$Event_var)))
+
+candidate_metric_vars <- resolve_candidate_metric_vars(
+  data = data_all,
+  base_model_vars = base_model_vars,
+  time_var = time_var,
+  event_vars = task_event_vars
+)
+
+spine_added_model_vars <- unique(c(base_model_vars, candidate_metric_vars))
+continuous_model_vars <- setdiff(spine_added_model_vars, sex_var)
+
+check_empty_variable_names(candidate_metric_vars, "candidate_metric_vars")
+check_empty_variable_names(spine_added_model_vars, "spine_added_model_vars")
+check_empty_variable_names(continuous_model_vars, "continuous_model_vars")
+
+required_vars <- unique(c("Diagnosis", time_var, base_model_vars, candidate_metric_vars, task_event_vars))
+required_vars <- trimws(as.character(required_vars))
+required_vars <- required_vars[!is.na(required_vars) & required_vars != ""]
+missing_vars <- setdiff(required_vars, names(data_all))
+
+if (length(missing_vars) > 0) {
+  stop(paste0("The following variables were not found in matched_result.xlsx. Check the column names:\n", paste(missing_vars, collapse = ", ")))
+}
+
+cat("\nBaseline model variables:\n")
+print(base_model_vars)
+cat("\nElastic net candidate variables:\n")
+print(candidate_metric_vars)
+cat("\nExtended model: Age + Sex + EDSS + candidates selected within each training fold using elastic net alpha = ", analysis_settings$elastic_net_alpha, "\n", sep = "")
+
+# ============================================================
+# 7. Run one repeated CV task
+# ============================================================
+
+run_one_repeated_cv_task <- function(task) {
+  task_id <- task$Task_ID
+  task_label <- task$Task_label
+  diagnosis_values <- task$Diagnosis_values
+  event_var <- trimws(as.character(task$Event_var))
+  
+  cat("\n============================================================\n")
+  cat("Running repeated K-fold internal cross-validation for task: ", task_id, "\n")
+  cat("Diagnosis group: ", paste(diagnosis_values, collapse = ", "), "\n")
+  cat("Outcome variable: ", event_var, "\n")
+  cat("Number of repeats: ", analysis_settings$n_repeats, "\n")
+  cat("K folds：", analysis_settings$k_folds, "\n")
+  cat("============================================================\n")
+  
+  task_data <- data_all %>%
+    filter(Diagnosis %in% diagnosis_values) %>%
+    dplyr::select(all_of(c("Diagnosis", time_var, event_var, base_model_vars, candidate_metric_vars)))
+  
+  task_data[[time_var]] <- as.numeric(task_data[[time_var]])
+  task_data[[event_var]] <- convert_event_to_binary(task_data[[event_var]])
+  task_data[[sex_var]] <- as.factor(task_data[[sex_var]])
+  
+  task_data <- task_data %>%
+    mutate(across(all_of(continuous_model_vars), as.numeric)) %>%
+    filter(
+      complete.cases(.),
+      !is.na(.data[[time_var]]),
+      !is.na(.data[[event_var]]),
+      .data[[time_var]] > 0,
+      .data[[event_var]] %in% c(0, 1)
+    ) %>%
+    mutate(OOF_subject_id = row_number())
+  
+  n_total <- nrow(task_data)
+  n_events <- sum(task_data[[event_var]] == 1)
+  n_nonevents <- sum(task_data[[event_var]] == 0)
+  
+  cat("\nComplete-case sample size: ", n_total, "\n")
+  cat("Number of events: ", n_events, "\n")
+  cat("Number without events: ", n_nonevents, "\n")
+  cat("Event rate: ", round(n_events / n_total, 4), "\n")
+  
+  if (n_total < analysis_settings$min_total_n) stop(paste0(task_id, ": Too few participants for cross-validation."))
+  if (n_events < analysis_settings$min_total_events) stop(paste0(task_id, ": Too few events for cross-validation."))
+  if (n_nonevents < analysis_settings$min_total_events) stop(paste0(task_id, ": Too few non-events for cross-validation."))
+  if (length(unique(task_data[[sex_var]])) < 2) stop(paste0(task_id, ": Sex has only one level and cannot be included in the Cox model."))
+  if (n_events < analysis_settings$k_folds) stop("Fewer events than folds. Reduce k_folds.")
+  if (n_nonevents < analysis_settings$k_folds) stop("Fewer non-events than folds. Reduce k_folds.")
+  
+  base_formula <- make_cox_formula(time_var = time_var, event_var = event_var, vars = base_model_vars)
+  
+  cv_results <- data.frame()
+  cv_status <- data.frame()
+  oof_predictions <- data.frame()
+  
+  for (rep_i in seq_len(analysis_settings$n_repeats)) {
+    if (rep_i %% 20 == 0) {
+      cat("Completed repeats: ", rep_i, "/", analysis_settings$n_repeats, "\n")
+    }
+    fold_id <- make_stratified_folds(data = task_data, event_var = event_var, k_folds = analysis_settings$k_folds)
+    
+    for (fold_i in seq_len(analysis_settings$k_folds)) {
+      train_raw <- task_data[fold_id != fold_i, , drop = FALSE]
+      valid_raw <- task_data[fold_id == fold_i, , drop = FALSE]
+      
+      n_train <- nrow(train_raw)
+      n_valid <- nrow(valid_raw)
+      train_events <- sum(train_raw[[event_var]] == 1)
+      valid_events <- sum(valid_raw[[event_var]] == 1)
+      train_nonevents <- sum(train_raw[[event_var]] == 0)
+      valid_nonevents <- sum(valid_raw[[event_var]] == 0)
+      
+      current_status <- data.frame(
+        Task_ID = task_id, Task_label = task_label, Repeat_ID = rep_i, Fold_ID = fold_i,
+        N_total = n_total, N_events_total = n_events,
+        N_train = n_train, N_valid = n_valid,
+        Events_train = train_events, Events_valid = valid_events,
+        Nonevents_train = train_nonevents, Nonevents_valid = valid_nonevents,
+        Status = "Success",
+        Base_model_warning = NA_character_, Spine_model_warning = NA_character_,
+        Base_model_error = NA_character_, Spine_model_error = NA_character_,
+        Elastic_net_alpha = analysis_settings$elastic_net_alpha,
+        Elastic_net_lambda_choice = analysis_settings$elastic_net_lambda_choice,
+        N_elastic_net_candidates = length(candidate_metric_vars),
+        N_elastic_net_selected = NA_integer_,
+        Elastic_net_selected_predictors = NA_character_,
+        Elastic_net_note = NA_character_,
+        stringsAsFactors = FALSE
+      )
+      
+      if (train_events < analysis_settings$min_train_events ||
+          valid_events < analysis_settings$min_valid_events ||
+          train_nonevents < analysis_settings$min_train_nonevents ||
+          valid_nonevents < analysis_settings$min_valid_nonevents) {
+        current_status$Status <- "Skipped: insufficient events/non-events in train or validation fold"
+        cv_status <- bind_rows(cv_status, current_status)
+        next
+      }
+      
+      if (length(unique(train_raw[[sex_var]])) < 2) {
+        current_status$Status <- "Skipped: Sex has <2 levels in training set"
+        cv_status <- bind_rows(cv_status, current_status)
+        next
+      }
+      
+      train_raw[[sex_var]] <- droplevels(as.factor(train_raw[[sex_var]]))
+      valid_raw[[sex_var]] <- factor(valid_raw[[sex_var]], levels = levels(train_raw[[sex_var]]))
+      
+      if (any(is.na(valid_raw[[sex_var]]))) {
+        current_status$Status <- "Skipped: validation Sex level absent in training set"
+        cv_status <- bind_rows(cv_status, current_status)
+        next
+      }
+      
+      train_data <- train_raw
+      valid_data <- valid_raw
+      
+      if (analysis_settings$standardize_continuous_predictors) {
+        scaled <- standardize_train_valid(
+          train_data = train_data,
+          valid_data = valid_data,
+          vars = continuous_model_vars
+        )
+        train_data <- scaled$train_data
+        valid_data <- scaled$valid_data
+      }
+      
+      en_screen <- screen_variables_elastic_net_cox(
+        train_data = train_data,
+        time_var = time_var,
+        event_var = event_var,
+        candidate_vars = candidate_metric_vars,
+        alpha = analysis_settings$elastic_net_alpha,
+        nfolds = analysis_settings$elastic_net_nfolds,
+        lambda_choice = analysis_settings$elastic_net_lambda_choice
+      )
+      
+      selected_metric_vars <- en_screen$selected_vars
+      selected_model_vars <- unique(c(base_model_vars, selected_metric_vars))
+      spine_formula <- make_cox_formula(time_var = time_var, event_var = event_var, vars = selected_model_vars)
+      
+      current_status$N_elastic_net_selected <- length(selected_metric_vars)
+      current_status$Elastic_net_selected_predictors <- collapse_selected_vars(selected_metric_vars)
+      current_status$Elastic_net_note <- en_screen$note
+      
+      base_fit <- fit_cox_safe(formula = base_formula, data = train_data)
+      spine_fit <- fit_cox_safe(formula = spine_formula, data = train_data)
+      
+      current_status$Base_model_warning <- base_fit$warning
+      current_status$Spine_model_warning <- spine_fit$warning
+      current_status$Base_model_error <- base_fit$error
+      current_status$Spine_model_error <- spine_fit$error
+      
+      if (is.null(base_fit$model) || is.null(spine_fit$model)) {
+        current_status$Status <- "Skipped: Cox model fitting failed"
+        cv_status <- bind_rows(cv_status, current_status)
+        next
+      }
+      
+      train_compare <- compare_train_models(base_model = base_fit$model, spine_model = spine_fit$model)
+      
+      train_data$Risk_score_base <- as.numeric(predict(base_fit$model, newdata = train_data, type = "lp"))
+      train_data$Risk_score_spine_added <- as.numeric(predict(spine_fit$model, newdata = train_data, type = "lp"))
+      
+      cutoff_base <- median(train_data$Risk_score_base, na.rm = TRUE)
+      cutoff_spine <- median(train_data$Risk_score_spine_added, na.rm = TRUE)
+      
+      valid_data$Risk_score_base <- as.numeric(predict(base_fit$model, newdata = valid_data, type = "lp"))
+      valid_data$Risk_score_spine_added <- as.numeric(predict(spine_fit$model, newdata = valid_data, type = "lp"))
+      
+      valid_data$Risk_group_base <- ifelse(valid_data$Risk_score_base > cutoff_base, "High risk", "Low risk")
+      valid_data$Risk_group_spine_added <- ifelse(valid_data$Risk_score_spine_added > cutoff_spine, "High risk", "Low risk")
+      
+      one_oof_prediction <- data.frame(
+        Task_ID = task_id,
+        Task_label = task_label,
+        Repeat_ID = rep_i,
+        Fold_ID = fold_i,
+        OOF_subject_id = valid_data$OOF_subject_id,
+        Diagnosis = valid_data$Diagnosis,
+        Followup_time = valid_data[[time_var]],
+        Followup_time_unit = "year",
+        Event = valid_data[[event_var]],
+        Risk_score_base = valid_data$Risk_score_base,
+        Risk_group_base = valid_data$Risk_group_base,
+        Train_cutoff_base = cutoff_base,
+        Risk_score_spine_added = valid_data$Risk_score_spine_added,
+        Risk_group_spine_added = valid_data$Risk_group_spine_added,
+        Train_cutoff_spine_added = cutoff_spine,
+        Elastic_net_alpha = analysis_settings$elastic_net_alpha,
+        Elastic_net_lambda_choice = analysis_settings$elastic_net_lambda_choice,
+        Elastic_net_lambda = en_screen$lambda,
+        N_elastic_net_selected = length(selected_metric_vars),
+        Elastic_net_selected_predictors = collapse_selected_vars(selected_metric_vars),
+        stringsAsFactors = FALSE
+      )
+      
+      oof_predictions <- bind_rows(oof_predictions, one_oof_prediction)
+      
+      c_base <- calc_cindex_safe(data = valid_data, time_var = time_var, event_var = event_var, score_var = "Risk_score_base")
+      c_spine <- calc_cindex_safe(data = valid_data, time_var = time_var, event_var = event_var, score_var = "Risk_score_spine_added")
+      
+      km_base <- eval_km_in_validation(valid_data = valid_data, time_var = time_var, event_var = event_var, score_var = "Risk_score_base", cutoff = cutoff_base)
+      km_spine <- eval_km_in_validation(valid_data = valid_data, time_var = time_var, event_var = event_var, score_var = "Risk_score_spine_added", cutoff = cutoff_spine)
+      
+      one_result <- data.frame(
+        Task_ID = task_id, Task_label = task_label, Repeat_ID = rep_i, Fold_ID = fold_i,
+        N_total = n_total, N_events_total = n_events,
+        N_train = n_train, N_valid = n_valid,
+        Events_train = train_events, Events_valid = valid_events,
+        Nonevents_train = train_nonevents, Nonevents_valid = valid_nonevents,
+        Elastic_net_alpha = analysis_settings$elastic_net_alpha,
+        Elastic_net_lambda_choice = analysis_settings$elastic_net_lambda_choice,
+        Elastic_net_lambda = en_screen$lambda,
+        N_elastic_net_candidates = length(candidate_metric_vars),
+        N_elastic_net_selected = length(selected_metric_vars),
+        Elastic_net_selected_predictors = collapse_selected_vars(selected_metric_vars),
+        Elastic_net_note = en_screen$note,
+        Selected_model_formula = paste(selected_model_vars, collapse = " + "),
+        Train_AIC_base = train_compare$Train_AIC_base,
+        Train_AIC_spine_added = train_compare$Train_AIC_spine_added,
+        Train_delta_AIC_spine_minus_base = train_compare$Train_delta_AIC_spine_minus_base,
+        Train_AIC_improved_by_spine = train_compare$Train_AIC_improved_by_spine,
+        Train_LRT_chisq = train_compare$Train_LRT_chisq,
+        Train_LRT_df = train_compare$Train_LRT_df,
+        Train_LRT_p = train_compare$Train_LRT_p,
+        Train_LRT_chisq_positive = train_compare$Train_LRT_chisq_positive,
+        Train_LRT_p_lt_0.05 = train_compare$Train_LRT_p_lt_0.05,
+        Train_cutoff_base = cutoff_base,
+        Train_cutoff_spine_added = cutoff_spine,
+        Validation_C_index_base = c_base$C_index,
+        Validation_C_index_SE_base = c_base$C_index_SE,
+        Validation_C_index_spine_added = c_spine$C_index,
+        Validation_C_index_SE_spine_added = c_spine$C_index_SE,
+        Validation_delta_C_index_spine_minus_base = c_spine$C_index - c_base$C_index,
+        Validation_C_index_improved_by_spine = ifelse(is.na(c_spine$C_index - c_base$C_index), NA, (c_spine$C_index - c_base$C_index) > 0),
+        Base_valid_N_low = km_base$N_low,
+        Base_valid_N_high = km_base$N_high,
+        Base_valid_Events_low = km_base$Events_low,
+        Base_valid_Events_high = km_base$Events_high,
+        Base_valid_Event_rate_low = km_base$Event_rate_low,
+        Base_valid_Event_rate_high = km_base$Event_rate_high,
+        Base_valid_Logrank_p = km_base$Logrank_p,
+        Base_valid_HR_high_vs_low = km_base$HR_high_vs_low,
+        Base_valid_HR_95CI_lower = km_base$HR_95CI_lower,
+        Base_valid_HR_95CI_upper = km_base$HR_95CI_upper,
+        Base_valid_HR_p = km_base$HR_p,
+        Spine_valid_N_low = km_spine$N_low,
+        Spine_valid_N_high = km_spine$N_high,
+        Spine_valid_Events_low = km_spine$Events_low,
+        Spine_valid_Events_high = km_spine$Events_high,
+        Spine_valid_Event_rate_low = km_spine$Event_rate_low,
+        Spine_valid_Event_rate_high = km_spine$Event_rate_high,
+        Spine_valid_Logrank_p = km_spine$Logrank_p,
+        Spine_valid_HR_high_vs_low = km_spine$HR_high_vs_low,
+        Spine_valid_HR_95CI_lower = km_spine$HR_95CI_lower,
+        Spine_valid_HR_95CI_upper = km_spine$HR_95CI_upper,
+        Spine_valid_HR_p = km_spine$HR_p,
+        Spine_valid_HR_gt_1 = ifelse(is.na(km_spine$HR_high_vs_low), NA, km_spine$HR_high_vs_low > 1),
+        Spine_valid_event_rate_high_gt_low = ifelse(is.na(km_spine$Event_rate_high) | is.na(km_spine$Event_rate_low), NA, km_spine$Event_rate_high > km_spine$Event_rate_low),
+        Spine_valid_Logrank_p_lt_0.05 = ifelse(is.na(km_spine$Logrank_p), NA, km_spine$Logrank_p < 0.05),
+        C_index_error_base = c_base$C_index_error,
+        C_index_error_spine = c_spine$C_index_error,
+        KM_error_base = km_base$KM_error,
+        KM_error_spine = km_spine$KM_error,
+        stringsAsFactors = FALSE
+      )
+      
+      cv_results <- bind_rows(cv_results, one_result)
+      cv_status <- bind_rows(cv_status, current_status)
+    }
+  }
+  
+  list(cv_results = cv_results, cv_status = cv_status, oof_predictions = oof_predictions)
+}
+
+# ============================================================
+# 8. Run all tasks
+# ============================================================
+
+all_cv_results <- data.frame()
+all_cv_status <- data.frame()
+all_oof_predictions <- data.frame()
+
+for (task in analysis_tasks) {
+  result <- tryCatch(
+    run_one_repeated_cv_task(task),
+    error = function(e) {
+      warning(paste0("Task ", task$Task_ID, " failed or was skipped: ", conditionMessage(e)))
+      list(
+        cv_results = data.frame(),
+        oof_predictions = data.frame(),
+        cv_status = data.frame(
+          Task_ID = task$Task_ID,
+          Task_label = task$Task_label,
+          Repeat_ID = NA_integer_,
+          Fold_ID = NA_integer_,
+          N_total = NA_integer_,
+          N_events_total = NA_integer_,
+          N_train = NA_integer_,
+          N_valid = NA_integer_,
+          Events_train = NA_integer_,
+          Events_valid = NA_integer_,
+          Nonevents_train = NA_integer_,
+          Nonevents_valid = NA_integer_,
+          Status = paste0("Task failed or skipped: ", conditionMessage(e)),
+          Base_model_warning = NA_character_,
+          Spine_model_warning = NA_character_,
+          Base_model_error = NA_character_,
+          Spine_model_error = NA_character_,
+          stringsAsFactors = FALSE
+        )
+      )
+    }
+  )
+  
+  all_cv_results <- bind_rows(all_cv_results, result$cv_results)
+  all_cv_status <- bind_rows(all_cv_status, result$cv_status)
+  
+  if (!is.null(result$oof_predictions) && nrow(result$oof_predictions) > 0) {
+    all_oof_predictions <- bind_rows(all_oof_predictions, result$oof_predictions)
+  }
+}
+
+# ============================================================
+# 9. Summaries
+# ============================================================
+
+indicator_guide <- data.frame(
+  Indicator = c(
+    "Train_LRT_p",
+    "Train_delta_AIC_spine_minus_base",
+    "Validation_delta_C_index_spine_minus_base",
+    "Proportion_validation_C_index_improved_by_spine",
+    "Spine_valid_event_rate_high_gt_low",
+    "Spine_valid_Logrank_p",
+    "OOF_validation_predictions",
+    "Apparent_KM_summary"
+  ),
+  Meaning = c(
+    "Training-set likelihood ratio test p-value comparing the elastic-net-selected and baseline models.",
+    "Training-set AIC of the elastic-net-selected model minus that of the baseline model.",
+    "Validation C-index of the elastic-net-selected model minus that of the baseline model.",
+    "Proportion of repeated CV folds in which the elastic-net-selected model has a higher validation C-index.",
+    "Whether the high-risk group has a higher event rate than the low-risk group in validation.",
+    "Validation log-rank p-value for the high- versus low-risk groups of the elastic-net-selected model.",
+    "Participant-level out-of-fold predictions for each validation fold, which can be used to plot out-of-fold KM curves.",
+    "HR, 95% CI, Cox p-value, and log-rank p-value for the full-cohort apparent KM curve presented in the main text."
+  ),
+  Supports_incremental_value_when = c(
+    "Train_LRT_p < 0.05 is an exploratory measure of model fit.",
+    "Train_delta_AIC_spine_minus_base < 0",
+    "Validation_delta_C_index_spine_minus_base > 0",
+    "Proportion_validation_C_index_improved_by_spine > 0.60 or > 0.70",
+    "TRUE",
+    "Spine_valid_Logrank_p < 0.05; in small samples, focus on consistency of the direction.",
+    "Used to construct out-of-fold risk stratification plots.",
+    "Check whether events are more frequent in the high-risk group and whether the KM curves separate in the expected direction. Report Apparent_HR_high_vs_low, Apparent_HR_95CI_lower, Apparent_HR_95CI_upper, and Apparent_Cox_p."
+  ),
+  stringsAsFactors = FALSE
+)
+
+if (nrow(all_cv_results) > 0) {
+  cv_summary <- all_cv_results %>%
+    group_by(Task_ID, Task_label) %>%
+    summarise(
+      N_successful_folds = n(),
+      N_repeats = analysis_settings$n_repeats,
+      K_folds = analysis_settings$k_folds,
+      Elastic_net_alpha = analysis_settings$elastic_net_alpha,
+      Elastic_net_lambda_choice = analysis_settings$elastic_net_lambda_choice,
+      Median_N_elastic_net_selected = median_na(N_elastic_net_selected),
+      Q25_N_elastic_net_selected = q25_na(N_elastic_net_selected),
+      Q75_N_elastic_net_selected = q75_na(N_elastic_net_selected),
+      Mean_train_AIC_base = mean_na(Train_AIC_base),
+      Median_train_AIC_base = median_na(Train_AIC_base),
+      Mean_train_AIC_spine = mean_na(Train_AIC_spine_added),
+      Median_train_AIC_spine = median_na(Train_AIC_spine_added),
+      Mean_train_delta_AIC = mean_na(Train_delta_AIC_spine_minus_base),
+      Median_train_delta_AIC = median_na(Train_delta_AIC_spine_minus_base),
+      Q25_train_delta_AIC = q25_na(Train_delta_AIC_spine_minus_base),
+      Q75_train_delta_AIC = q75_na(Train_delta_AIC_spine_minus_base),
+      Proportion_train_AIC_improved_by_spine = prop_true(Train_AIC_improved_by_spine),
+      Mean_train_LRT_chisq = mean_na(Train_LRT_chisq),
+      Median_train_LRT_chisq = median_na(Train_LRT_chisq),
+      Mean_train_LRT_p = mean_na(Train_LRT_p),
+      Median_train_LRT_p = median_na(Train_LRT_p),
+      Q25_train_LRT_p = q25_na(Train_LRT_p),
+      Q75_train_LRT_p = q75_na(Train_LRT_p),
+      Proportion_train_LRT_p_lt_0.05 = prop_true(Train_LRT_p_lt_0.05),
+      Mean_validation_C_index_base = mean_na(Validation_C_index_base),
+      SD_validation_C_index_base = sd_na(Validation_C_index_base),
+      Median_validation_C_index_base = median_na(Validation_C_index_base),
+      Q25_validation_C_index_base = q25_na(Validation_C_index_base),
+      Q75_validation_C_index_base = q75_na(Validation_C_index_base),
+      Mean_validation_C_index_spine = mean_na(Validation_C_index_spine_added),
+      SD_validation_C_index_spine = sd_na(Validation_C_index_spine_added),
+      Median_validation_C_index_spine = median_na(Validation_C_index_spine_added),
+      Q25_validation_C_index_spine = q25_na(Validation_C_index_spine_added),
+      Q75_validation_C_index_spine = q75_na(Validation_C_index_spine_added),
+      Mean_validation_delta_C_index = mean_na(Validation_delta_C_index_spine_minus_base),
+      SD_validation_delta_C_index = sd_na(Validation_delta_C_index_spine_minus_base),
+      Median_validation_delta_C_index = median_na(Validation_delta_C_index_spine_minus_base),
+      Q25_validation_delta_C_index = q25_na(Validation_delta_C_index_spine_minus_base),
+      Q75_validation_delta_C_index = q75_na(Validation_delta_C_index_spine_minus_base),
+      Proportion_validation_C_index_improved_by_spine = prop_true(Validation_C_index_improved_by_spine),
+      Median_base_valid_HR = median_na(Base_valid_HR_high_vs_low),
+      Median_base_valid_logrank_p = median_na(Base_valid_Logrank_p),
+      Median_base_event_rate_low = median_na(Base_valid_Event_rate_low),
+      Median_base_event_rate_high = median_na(Base_valid_Event_rate_high),
+      Median_spine_valid_HR = median_na(Spine_valid_HR_high_vs_low),
+      Q25_spine_valid_HR = q25_na(Spine_valid_HR_high_vs_low),
+      Q75_spine_valid_HR = q75_na(Spine_valid_HR_high_vs_low),
+      Proportion_spine_valid_HR_gt_1 = prop_true(Spine_valid_HR_gt_1),
+      Median_spine_valid_logrank_p = median_na(Spine_valid_Logrank_p),
+      Q25_spine_valid_logrank_p = q25_na(Spine_valid_Logrank_p),
+      Q75_spine_valid_logrank_p = q75_na(Spine_valid_Logrank_p),
+      Proportion_spine_valid_logrank_p_lt_0.05 = prop_true(Spine_valid_Logrank_p_lt_0.05),
+      Median_spine_event_rate_low = median_na(Spine_valid_Event_rate_low),
+      Median_spine_event_rate_high = median_na(Spine_valid_Event_rate_high),
+      Proportion_spine_event_rate_high_gt_low = prop_true(Spine_valid_event_rate_high_gt_low),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      Base_model = paste(base_model_vars, collapse = " + "),
+      Spine_added_model = paste0(
+        paste(base_model_vars, collapse = " + "),
+        " + elastic net-selected candidate metrics (alpha = ",
+        analysis_settings$elastic_net_alpha,
+        ", ",
+        analysis_settings$elastic_net_lambda_choice,
+        ")"
+      ),
+      Overall_incremental_value_interpretation = case_when(
+        Proportion_validation_C_index_improved_by_spine >= 0.70 &
+          Median_validation_delta_C_index > 0 &
+          Proportion_train_AIC_improved_by_spine >= 0.70 ~
+          "Consistent support for incremental value of spinal cord metrics",
+        Proportion_validation_C_index_improved_by_spine >= 0.60 &
+          Median_validation_delta_C_index > 0 &
+          Proportion_train_AIC_improved_by_spine >= 0.60 ~
+          "Moderate support for incremental value of spinal cord metrics",
+        Proportion_validation_C_index_improved_by_spine > 0.50 &
+          Median_validation_delta_C_index > 0 ~
+          "Weak or exploratory support for incremental value",
+        TRUE ~ "Limited evidence for incremental value in repeated internal CV"
+      )
+    ) %>%
+    dplyr::relocate(Base_model, Spine_added_model, Overall_incremental_value_interpretation, .after = Task_label)
+  
+  cv_results_formatted <- all_cv_results %>% mutate(across(where(is.numeric), ~ round(.x, 5)))
+  cv_summary_formatted <- cv_summary %>% mutate(across(where(is.numeric), ~ round(.x, 5)))
+} else {
+  cv_summary <- data.frame()
+  cv_results_formatted <- data.frame()
+  cv_summary_formatted <- data.frame()
+}
+
+if (nrow(all_cv_status) > 0) {
+  cv_status_summary <- all_cv_status %>% group_by(Task_ID, Status) %>% summarise(N = n(), .groups = "drop") %>% arrange(Task_ID, desc(N))
+} else {
+  cv_status_summary <- data.frame()
+}
+
+# Elastic net selection frequency
+if (nrow(all_cv_results) > 0 && "Elastic_net_selected_predictors" %in% names(all_cv_results)) {
+  elastic_net_selection_frequency <- all_cv_results %>%
+    dplyr::select(Task_ID, Task_label, Elastic_net_selected_predictors) %>%
+    mutate(Elastic_net_selected_predictors = ifelse(is.na(Elastic_net_selected_predictors), "None selected", Elastic_net_selected_predictors)) %>%
+    tidyr::separate_rows(Elastic_net_selected_predictors, sep = ";\\s*") %>%
+    mutate(Elastic_net_selected_predictors = trimws(Elastic_net_selected_predictors)) %>%
+    filter(!is.na(Elastic_net_selected_predictors), Elastic_net_selected_predictors != "", Elastic_net_selected_predictors != "None selected") %>%
+    group_by(Task_ID, Task_label, Variable = Elastic_net_selected_predictors) %>%
+    summarise(N_selected_folds = n(), .groups = "drop_last") %>%
+    mutate(Selection_frequency = N_selected_folds / sum(N_selected_folds) * NA_real_) %>%
+    ungroup()
+  
+  task_fold_counts <- all_cv_results %>% count(Task_ID, name = "N_successful_folds_for_task")
+  elastic_net_selection_frequency <- elastic_net_selection_frequency %>%
+    left_join(task_fold_counts, by = "Task_ID") %>%
+    mutate(Selection_frequency = N_selected_folds / N_successful_folds_for_task) %>%
+    arrange(Task_ID, desc(Selection_frequency), Variable)
+} else {
+  elastic_net_selection_frequency <- data.frame()
+}
+
+if (exists("all_oof_predictions") && nrow(all_oof_predictions) > 0) {
+  oof_predictions_formatted <- all_oof_predictions %>% mutate(across(where(is.numeric), ~ round(.x, 5)))
+} else {
+  oof_predictions_formatted <- data.frame()
+}
+
+# ============================================================
+# 10. Plot functions: Nature-style main figure and full-cohort apparent KM
+# ============================================================
+
+col_base <- "#9E9E9E"
+col_spine <- "#2F5D7E"
+col_hist_fill <- "#D9D9D9"
+col_text_dark <- "#202020"
+
+# Use the same y-axis tick label styling for all figures.
+# Use black, regular sans-serif text at 6.8 pt.
+y_axis_tick_size <- 6.8
+y_axis_tick_family <- "sans"
+y_axis_tick_face <- "plain"
+y_axis_tick_colour <- "#000000"
+
+theme_nature <- function(base_size = 10.5) {
+  theme_classic(base_size = base_size) +
+    theme(
+      text = element_text(family = "sans", colour = col_text_dark),
+      axis.title = element_text(size = base_size + 0.3),
+      axis.text = element_text(size = base_size - 0.2),
+      axis.text.y = element_text(
+        size = y_axis_tick_size,
+        family = y_axis_tick_family,
+        face = y_axis_tick_face,
+        colour = y_axis_tick_colour
+      ),
+      plot.title = element_text(size = base_size + 1.0, face = "bold"),
+      plot.subtitle = element_text(size = base_size - 0.1),
+      plot.caption = element_text(size = base_size - 0.8),
+      legend.title = element_blank(),
+      legend.text = element_text(size = base_size - 0.2),
+      legend.position = "bottom",
+      plot.margin = margin(6, 6, 6, 6)
+    )
+}
+
+plot_nature_main_figures <- function(all_cv_results, cv_summary, nature_plot_dir) {
+  if (nrow(all_cv_results) == 0 || nrow(cv_summary) == 0) return(invisible(NULL))
+  main_figure_tasks <- unique(cv_summary$Task_ID)
+  for (task_id_use in main_figure_tasks) {
+    cv_summary_plot <- cv_summary %>% filter(Task_ID == task_id_use)
+    cv_fold_plot <- all_cv_results %>% filter(Task_ID == task_id_use)
+    if (nrow(cv_summary_plot) == 0 || nrow(cv_fold_plot) == 0) next
+    task_label_use <- cv_summary_plot$Task_label[1]
+    prop_c_improve <- as.numeric(cv_summary_plot$Proportion_validation_C_index_improved_by_spine[1])
+    mean_delta_c <- as.numeric(cv_summary_plot$Mean_validation_delta_C_index[1])
+    median_delta_c <- as.numeric(cv_summary_plot$Median_validation_delta_C_index[1])
+    prop_aic_improve <- as.numeric(cv_summary_plot$Proportion_train_AIC_improved_by_spine[1])
+    median_delta_aic <- as.numeric(cv_summary_plot$Median_train_delta_AIC[1])
+    prop_lrt_sig <- as.numeric(cv_summary_plot$Proportion_train_LRT_p_lt_0.05[1])
+    prop_event_rate <- as.numeric(cv_summary_plot$Proportion_spine_event_rate_high_gt_low[1])
+    overall_text <- cv_summary_plot$Overall_incremental_value_interpretation[1]
+    p_cindex <- tryCatch(wilcox.test(cv_fold_plot$Validation_C_index_spine_added, cv_fold_plot$Validation_C_index_base, paired = TRUE)$p.value, error = function(e) NA_real_)
+    p_aic <- tryCatch(wilcox.test(cv_fold_plot$Train_AIC_spine_added, cv_fold_plot$Train_AIC_base, paired = TRUE)$p.value, error = function(e) NA_real_)
+    cindex_long <- cv_fold_plot %>%
+      dplyr::select(Repeat_ID, Fold_ID, Validation_C_index_base, Validation_C_index_spine_added) %>%
+      pivot_longer(cols = c(Validation_C_index_base, Validation_C_index_spine_added), names_to = "Model", values_to = "Validation_C_index") %>%
+      mutate(
+        Model = case_when(
+          Model == "Validation_C_index_base" ~ "Baseline model",
+          Model == "Validation_C_index_spine_added" ~ "Elastic-net-selected model",
+          TRUE ~ Model
+        ),
+        Model = factor(Model, levels = c("Baseline model", "Elastic-net-selected model"))
+      )
+    y_max_cindex <- max(cindex_long$Validation_C_index, na.rm = TRUE)
+    y_min_cindex <- min(cindex_long$Validation_C_index, na.rm = TRUE)
+    p_main_A <- ggplot(cindex_long, aes(x = Model, y = Validation_C_index, fill = Model)) +
+      geom_boxplot(width = 0.50, outlier.shape = NA, alpha = 0.92, linewidth = 0.45) +
+      geom_jitter(aes(color = Model), width = 0.13, alpha = 0.35, size = 0.95, stroke = 0) +
+      scale_fill_manual(values = c("Baseline model" = col_base, "Elastic-net-selected model" = col_spine)) +
+      scale_color_manual(values = c("Baseline model" = col_base, "Elastic-net-selected model" = col_spine)) +
+      annotate("text", x = 1.5, y = y_max_cindex - 0.03 * (y_max_cindex - y_min_cindex),
+               label = paste0("Improved in ", safe_percent(prop_c_improve, accuracy = 0.1), " of folds"), size = 2.8) +
+      labs(title = "Validation discrimination", subtitle = paste0("Paired Wilcoxon P = ", format_p(p_cindex)), x = NULL, y = "Validation C-index") +
+      theme_nature() + theme(legend.position = "none")
+    p_main_B <- ggplot(cv_fold_plot, aes(x = Validation_delta_C_index_spine_minus_base)) +
+      geom_histogram(aes(y = after_stat(density)), bins = 24, fill = col_hist_fill, color = "white", linewidth = 0.3) +
+      geom_density(color = col_spine, linewidth = 0.9, na.rm = TRUE) +
+      geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.5) +
+      geom_vline(xintercept = median_delta_c, color = col_spine, linewidth = 0.8) +
+      labs(title = expression(Delta*"C-index distribution"), subtitle = paste0("Median = ", round(median_delta_c, 3), "; Mean = ", round(mean_delta_c, 3)),
+           x = expression(Delta*"C-index (elastic-net-selected - base)"), y = "Density") +
+      theme_nature()
+    p_main_C <- ggplot(cv_fold_plot, aes(x = Train_delta_AIC_spine_minus_base)) +
+      geom_histogram(aes(y = after_stat(density)), bins = 24, fill = col_hist_fill, color = "white", linewidth = 0.3) +
+      geom_density(color = col_spine, linewidth = 0.9, na.rm = TRUE) +
+      geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.5) +
+      geom_vline(xintercept = median_delta_aic, color = col_spine, linewidth = 0.8) +
+      labs(title = expression(Delta*"AIC distribution"), subtitle = paste0("Median = ", round(median_delta_aic, 2), "; paired Wilcoxon P = ", format_p(p_aic)),
+           x = expression(Delta*"AIC (elastic-net-selected - base)"), y = "Density") +
+      theme_nature()
+    summary_plot_df <- data.frame(
+      Metric = c("Validation C-index improved", "Training AIC improved", "Training LRT P < 0.05", "High-risk event rate > low-risk"),
+      Value = c(prop_c_improve, prop_aic_improve, prop_lrt_sig, prop_event_rate)
+    ) %>% mutate(Metric = factor(Metric, levels = rev(Metric)))
+    p_main_D <- ggplot(summary_plot_df, aes(x = Value, y = Metric)) +
+      geom_segment(aes(x = 0, xend = Value, y = Metric, yend = Metric), linewidth = 0.7, color = "grey70") +
+      geom_point(size = 2.8, color = col_spine) +
+      geom_text(aes(label = safe_percent(Value, accuracy = 0.1)), hjust = -0.12, size = 2.8) +
+      scale_x_continuous(limits = c(0, 1.08), labels = percent_format(accuracy = 1), expand = expansion(mult = c(0, 0))) +
+      labs(title = "Consistency across CV folds", subtitle = overall_text, x = "Proportion of folds", y = NULL) +
+      theme_nature()
+    main_figure <- (p_main_A | p_main_B) / (p_main_C | p_main_D) +
+      plot_annotation(
+        title = "Incremental prognostic value of upper cervical spinal cord metrics",
+        subtitle = paste0(task_label_use, " | Internal cross-validation: Baseline model vs elastic-net-selected model"),
+        theme = theme(plot.title = element_text(size = 11.5, face = "bold", family = "sans"), plot.subtitle = element_text(size = 9, family = "sans"))
+      )
+    file_prefix <- safe_filename(task_id_use)
+    ggsave(
+      filename = file.path(nature_plot_dir, paste0(file_prefix, "_Figure_main_internalCV_elastic_net_Nature_style.tiff")),
+      plot = main_figure,
+      width = analysis_settings$nature_main_width_cm,
+      height = analysis_settings$nature_main_height_cm,
+      units = "cm",
+      dpi = analysis_settings$plot_dpi,
+      device = "tiff",
+      compression = "lzw",
+      bg = "white"
+    )
+  }
+}
+
+fit_apparent_km_for_task_model <- function(task,
+                                           model_id,
+                                           model_label) {
+  task_id_use <- task$Task_ID
+  task_label_use <- task$Task_label
+  diagnosis_values <- task$Diagnosis_values
+  event_var <- trimws(as.character(task$Event_var))
+  
+  task_data <- data_all %>%
+    filter(Diagnosis %in% diagnosis_values) %>%
+    dplyr::select(all_of(c("Diagnosis", time_var, event_var, base_model_vars, candidate_metric_vars)))
+  
+  task_data[[time_var]] <- as.numeric(task_data[[time_var]])
+  task_data[[event_var]] <- convert_event_to_binary(task_data[[event_var]])
+  task_data[[sex_var]] <- as.factor(task_data[[sex_var]])
+  
+  task_data <- task_data %>%
+    mutate(across(all_of(continuous_model_vars), as.numeric)) %>%
+    filter(
+      complete.cases(.),
+      !is.na(.data[[time_var]]),
+      !is.na(.data[[event_var]]),
+      .data[[time_var]] > 0,
+      .data[[event_var]] %in% c(0, 1)
+    ) %>%
+    mutate(Full_subject_id = row_number())
+  
+  n_total <- nrow(task_data)
+  n_events <- sum(task_data[[event_var]] == 1, na.rm = TRUE)
+  n_nonevents <- sum(task_data[[event_var]] == 0, na.rm = TRUE)
+  
+  if (n_total < analysis_settings$min_total_n) {
+    stop(paste0(task_id_use, ": Too few complete cases in the full cohort to plot apparent KM."))
+  }
+  if (n_events < analysis_settings$min_total_events || n_nonevents < analysis_settings$min_total_events) {
+    stop(paste0(task_id_use, ": Too few events or non-events in the full cohort to plot apparent KM."))
+  }
+  if (length(unique(task_data[[sex_var]])) < 2) {
+    stop(paste0(task_id_use, ": Sex has only one level and cannot be included in the final Cox model."))
+  }
+  
+  task_data[[sex_var]] <- droplevels(as.factor(task_data[[sex_var]]))
+  full_data <- task_data
+  
+  if (analysis_settings$standardize_continuous_predictors) {
+    for (v in continuous_model_vars) {
+      mu <- mean(full_data[[v]], na.rm = TRUE)
+      sdv <- sd(full_data[[v]], na.rm = TRUE)
+      if (is.na(sdv) || sdv == 0) {
+        full_data[[v]] <- 0
+      } else {
+        full_data[[v]] <- (full_data[[v]] - mu) / sdv
+      }
+    }
+  }
+  
+  selected_metric_vars <- character(0)
+  en_lambda <- NA_real_
+  en_note <- NA_character_
+  en_coef_table <- data.frame()
+  
+  if (model_id == "Base_model") {
+    selected_model_vars <- base_model_vars
+    en_note <- "Baseline model; no elastic-net candidate metrics added"
+  } else if (model_id == "Elastic_net_selected_model") {
+    set.seed(analysis_settings$seed + match(task_id_use, vapply(analysis_tasks, function(x) x$Task_ID, character(1))))
+    en_screen <- screen_variables_elastic_net_cox(
+      train_data = full_data,
+      time_var = time_var,
+      event_var = event_var,
+      candidate_vars = candidate_metric_vars,
+      alpha = analysis_settings$elastic_net_alpha,
+      nfolds = analysis_settings$elastic_net_nfolds,
+      lambda_choice = analysis_settings$elastic_net_lambda_choice
+    )
+    selected_metric_vars <- en_screen$selected_vars
+    selected_model_vars <- unique(c(base_model_vars, selected_metric_vars))
+    en_lambda <- en_screen$lambda
+    en_note <- en_screen$note
+    en_coef_table <- en_screen$coefficient_table
+  } else {
+    stop(paste0("Unknown model_id: ", model_id))
+  }
+  
+  model_formula <- make_cox_formula(time_var = time_var, event_var = event_var, vars = selected_model_vars)
+  final_fit <- fit_cox_safe(formula = model_formula, data = full_data)
+  if (is.null(final_fit$model)) {
+    stop(paste0(task_id_use, " - ", model_id, ": Final Cox model fit failed: ", final_fit$error))
+  }
+  
+  full_data$Risk_score <- as.numeric(predict(final_fit$model, newdata = full_data, type = "lp"))
+  cutoff <- median(full_data$Risk_score, na.rm = TRUE)
+  full_data$Risk_group <- ifelse(full_data$Risk_score > cutoff, "High risk", "Low risk")
+  full_data$Risk_group <- factor(full_data$Risk_group, levels = c("Low risk", "High risk"))
+  
+  tmp <- full_data %>%
+    filter(
+      !is.na(Risk_score),
+      !is.na(Risk_group),
+      !is.na(.data[[time_var]]),
+      .data[[time_var]] > 0,
+      !is.na(.data[[event_var]]),
+      .data[[event_var]] %in% c(0, 1)
+    )
+  
+  if (n_distinct(tmp$Risk_group) < 2) {
+    stop(paste0(task_id_use, " - ", model_id, ": Apparent KM has only one risk group."))
+  }
+  if (sum(tmp[[event_var]] == 1, na.rm = TRUE) < 1) {
+    stop(paste0(task_id_use, " - ", model_id, ": Apparent KM has no events."))
+  }
+  
+  km_formula <- as.formula(paste0("Surv(", bt(time_var), ", ", bt(event_var), ") ~ Risk_group"))
+  logrank_fit <- survival::survdiff(km_formula, data = tmp)
+  logrank_p <- pchisq(logrank_fit$chisq, df = length(logrank_fit$n) - 1, lower.tail = FALSE)
+  group_cox <- tryCatch(survival::coxph(km_formula, data = tmp, ties = "efron"), error = function(e) e)
+  
+  HR_high_vs_low <- NA_real_
+  HR_95CI_lower <- NA_real_
+  HR_95CI_upper <- NA_real_
+  HR_p <- NA_real_
+  Cox_error <- NA_character_
+  
+  if (!inherits(group_cox, "error")) {
+    sm_group <- summary(group_cox)
+    HR_high_vs_low <- as.numeric(sm_group$coefficients[1, "exp(coef)"])
+    HR_p <- as.numeric(sm_group$coefficients[1, "Pr(>|z|)"])
+    HR_95CI_lower <- as.numeric(sm_group$conf.int[1, "lower .95"])
+    HR_95CI_upper <- as.numeric(sm_group$conf.int[1, "upper .95"])
+  } else {
+    Cox_error <- conditionMessage(group_cox)
+  }
+  
+  n_low <- sum(tmp$Risk_group == "Low risk", na.rm = TRUE)
+  n_high <- sum(tmp$Risk_group == "High risk", na.rm = TRUE)
+  events_low <- sum(tmp[[event_var]] == 1 & tmp$Risk_group == "Low risk", na.rm = TRUE)
+  events_high <- sum(tmp[[event_var]] == 1 & tmp$Risk_group == "High risk", na.rm = TRUE)
+  
+  final_coef_table <- tryCatch(
+    {
+      sm_final <- summary(final_fit$model)
+      data.frame(
+        Task_ID = task_id_use,
+        Task_label = task_label_use,
+        Model_ID = model_id,
+        Model_label = model_label,
+        Term = rownames(sm_final$coefficients),
+        Coefficient = as.numeric(sm_final$coefficients[, "coef"]),
+        HR = as.numeric(sm_final$coefficients[, "exp(coef)"]),
+        HR_95CI_lower = as.numeric(sm_final$conf.int[, "lower .95"]),
+        HR_95CI_upper = as.numeric(sm_final$conf.int[, "upper .95"]),
+        P_value = as.numeric(sm_final$coefficients[, "Pr(>|z|)"]),
+        stringsAsFactors = FALSE
+      )
+    },
+    error = function(e) {
+      data.frame(
+        Task_ID = task_id_use,
+        Task_label = task_label_use,
+        Model_ID = model_id,
+        Model_label = model_label,
+        Term = NA_character_,
+        Coefficient = NA_real_,
+        HR = NA_real_,
+        HR_95CI_lower = NA_real_,
+        HR_95CI_upper = NA_real_,
+        P_value = NA_real_,
+        stringsAsFactors = FALSE
+      )
+    }
+  )
+  
+  if (nrow(en_coef_table) > 0) {
+    en_coef_table <- en_coef_table %>%
+      mutate(
+        Task_ID = task_id_use,
+        Task_label = task_label_use,
+        Model_ID = model_id,
+        Model_label = model_label,
+        Elastic_net_lambda = en_lambda
+      ) %>%
+      dplyr::relocate(Task_ID, Task_label, Model_ID, Model_label, Elastic_net_lambda)
+  }
+  
+  apparent_summary <- data.frame(
+    Task_ID = task_id_use,
+    Task_label = task_label_use,
+    Model_ID = model_id,
+    Model_label = model_label,
+    Analysis_type = "Full-cohort apparent KM",
+    Event_var = event_var,
+    N_subjects = nrow(tmp),
+    N_events = sum(tmp[[event_var]] == 1, na.rm = TRUE),
+    N_nonevents = sum(tmp[[event_var]] == 0, na.rm = TRUE),
+    Event_rate = sum(tmp[[event_var]] == 1, na.rm = TRUE) / nrow(tmp),
+    Risk_score_cutoff = cutoff,
+    N_low = n_low,
+    N_high = n_high,
+    Events_low = events_low,
+    Events_high = events_high,
+    Event_rate_low = ifelse(n_low > 0, events_low / n_low, NA_real_),
+    Event_rate_high = ifelse(n_high > 0, events_high / n_high, NA_real_),
+    Followup_time_unit = "year",
+    Median_followup_year_low = suppressWarnings(median(tmp[[time_var]][tmp$Risk_group == "Low risk"], na.rm = TRUE)),
+    Median_followup_year_high = suppressWarnings(median(tmp[[time_var]][tmp$Risk_group == "High risk"], na.rm = TRUE)),
+    Apparent_HR_high_vs_low = HR_high_vs_low,
+    Apparent_HR_95CI_lower = HR_95CI_lower,
+    Apparent_HR_95CI_upper = HR_95CI_upper,
+    Apparent_Cox_p = HR_p,
+    Apparent_Logrank_chisq = as.numeric(logrank_fit$chisq),
+    Apparent_Logrank_p = logrank_p,
+    Final_model_AIC = tryCatch(AIC(final_fit$model), error = function(e) NA_real_),
+    Final_model_logLik = tryCatch(as.numeric(logLik(final_fit$model)), error = function(e) NA_real_),
+    Final_model_formula = paste(selected_model_vars, collapse = " + "),
+    N_elastic_net_candidates = length(candidate_metric_vars),
+    N_elastic_net_selected = length(selected_metric_vars),
+    Elastic_net_selected_predictors = collapse_selected_vars(selected_metric_vars),
+    Elastic_net_alpha = analysis_settings$elastic_net_alpha,
+    Elastic_net_lambda_choice = analysis_settings$elastic_net_lambda_choice,
+    Elastic_net_lambda = en_lambda,
+    Elastic_net_note = en_note,
+    Final_model_warning = final_fit$warning,
+    Cox_group_error = Cox_error,
+    Output_file = NA_character_,
+    stringsAsFactors = FALSE
+  )
+  
+  data_used <- tmp %>%
+    transmute(
+      Task_ID = task_id_use,
+      Task_label = task_label_use,
+      Model_ID = model_id,
+      Model_label = model_label,
+      Analysis_type = "Full-cohort apparent KM",
+      Full_subject_id = Full_subject_id,
+      Diagnosis = Diagnosis,
+      Followup_time = .data[[time_var]],
+      Followup_time_unit = "year",
+      Event = .data[[event_var]],
+      Risk_score = Risk_score,
+      Risk_group = as.character(Risk_group),
+      Risk_score_cutoff = cutoff,
+      Final_model_formula = paste(selected_model_vars, collapse = " + "),
+      Elastic_net_selected_predictors = collapse_selected_vars(selected_metric_vars)
+    )
+  
+  list(
+    summary = apparent_summary,
+    data_used = data_used,
+    final_coefficient_table = final_coef_table,
+    elastic_net_full_coefficient_table = en_coef_table
+  )
+}
+
+plot_apparent_km_from_data <- function(data_used,
+                                       summary_row,
+                                       apparent_km_dir,
+                                       plot_dpi = 600) {
+  dir.create(apparent_km_dir, recursive = TRUE, showWarnings = FALSE)
+  
+  task_id_use <- summary_row$Task_ID[1]
+  model_id <- summary_row$Model_ID[1]
+  model_label <- summary_row$Model_label[1]
+  task_label_use <- summary_row$Task_label[1]
+  
+  tmp <- data_used %>%
+    filter(Task_ID == task_id_use, Model_ID == model_id) %>%
+    mutate(
+      Followup_time = as.numeric(Followup_time),
+      Event = as.numeric(Event),
+      Risk_group = factor(Risk_group, levels = c("Low risk", "High risk"))
+    ) %>%
+    filter(
+      !is.na(Followup_time),
+      Followup_time > 0,
+      Event %in% c(0, 1),
+      !is.na(Risk_group)
+    )
+  
+  if (nrow(tmp) == 0) stop(paste0(task_id_use, " - ", model_id, ": no apparent KM data to plot."))
+  
+  km_formula <- as.formula("Surv(Followup_time, Event) ~ Risk_group")
+  km_fit <- survival::survfit(km_formula, data = tmp)
+  km_df <- survfit_to_df(km_fit)
+  km_df$Risk_group <- ifelse(grepl("High risk", km_df$strata, ignore.case = TRUE), "High risk", "Low risk")
+  km_df$Risk_group <- factor(km_df$Risk_group, levels = c("Low risk", "High risk"))
+  
+  hr_text <- ifelse(
+    is.na(summary_row$Apparent_HR_high_vs_low[1]),
+    "HR = NA",
+    paste0(
+      "HR = ", sprintf("%.2f", summary_row$Apparent_HR_high_vs_low[1]),
+      " (95% CI ", sprintf("%.2f", summary_row$Apparent_HR_95CI_lower[1]),
+      "-", sprintf("%.2f", summary_row$Apparent_HR_95CI_upper[1]), ")",
+      "; Cox P = ", format_p(summary_row$Apparent_Cox_p[1])
+    )
+  )
+  
+  p <- ggplot(km_df, aes(x = time, y = surv, color = Risk_group)) +
+    geom_step(linewidth = 0.85) +
+    scale_color_manual(values = c("Low risk" = col_base, "High risk" = col_spine)) +
+    scale_x_continuous(expand = ggplot2::expansion(mult = c(0.02, 0.02))) +
+    scale_y_continuous(limits = c(0, 1), labels = scales::percent_format(accuracy = 1), expand = ggplot2::expansion(mult = c(0.02, 0.02))) +
+    labs(
+      title = paste0("Full-cohort apparent KM curve: ", model_label),
+      subtitle = paste0(
+        "Task: ", task_label_use,
+        "\n", hr_text,
+        "; log-rank p = ", format_p(summary_row$Apparent_Logrank_p[1]),
+        "\nLow risk: n = ", summary_row$N_low[1], ", events = ", summary_row$Events_low[1],
+        "; High risk: n = ", summary_row$N_high[1], ", events = ", summary_row$Events_high[1]
+      ),
+      x = "Follow-up time (years)",
+      y = "Survival probability"
+    ) +
+    theme_nature()
+  
+  out_tiff <- file.path(
+    apparent_km_dir,
+    paste0(safe_filename(task_id_use), "_", safe_filename(model_id), "_Full_cohort_apparent_KM.tiff")
+  )
+  
+  ggsave(
+    filename = out_tiff,
+    plot = p,
+    width = 9,
+    height = 8,
+    units = "cm",
+    dpi = plot_dpi,
+    device = "tiff",
+    compression = "lzw",
+    bg = "white"
+  )
+  
+  list(plot = p, output_file = out_tiff)
+}
+
+plot_main_text_1x3_with_apparent_km <- function(apparent_km_plot,
+                                                all_cv_results,
+                                                task_id_use = "NMOSD_EDSS_Progress",
+                                                main_text_dir,
+                                                plot_dpi = 600) {
+  cv_fold_plot <- all_cv_results %>% filter(Task_ID == task_id_use)
+  if (nrow(cv_fold_plot) == 0) stop(paste0(task_id_use, ": no per-fold CV results."))
+  
+  cv_fold_plot <- cv_fold_plot %>%
+    mutate(
+      Validation_C_index_base = as.numeric(Validation_C_index_base),
+      Validation_C_index_spine_added = as.numeric(Validation_C_index_spine_added),
+      Delta_C_index = Validation_C_index_spine_added - Validation_C_index_base,
+      Fold_row = row_number()
+    )
+  
+  median_c_base <- median(cv_fold_plot$Validation_C_index_base, na.rm = TRUE)
+  median_c_img <- median(cv_fold_plot$Validation_C_index_spine_added, na.rm = TRUE)
+  median_delta_c <- median(cv_fold_plot$Delta_C_index, na.rm = TRUE)
+  prop_c_improve <- mean(cv_fold_plot$Delta_C_index > 0, na.rm = TRUE)
+  task_label_use <- unique(cv_fold_plot$Task_label)[1]
+  
+  # Panel A: full-cohort apparent KM. Keep the subtitle from the KM plot but make the panel title concise.
+  p_KM <- apparent_km_plot +
+    labs(
+      title = "Apparent risk stratification",
+      x = "Follow-up time (years)",
+      y = "Survival probability"
+    ) +
+    theme(
+      plot.title = element_text(size = 11.0, face = "bold"),
+      plot.subtitle = element_text(size = 8.2, lineheight = 0.95),
+      legend.position = "bottom"
+    )
+  
+  cindex_long <- data.frame(
+    Fold_row = cv_fold_plot$Fold_row,
+    `Baseline model` = cv_fold_plot$Validation_C_index_base,
+    `Imaging-added model` = cv_fold_plot$Validation_C_index_spine_added,
+    check.names = FALSE
+  ) %>%
+    pivot_longer(cols = c("Baseline model", "Imaging-added model"), names_to = "Model", values_to = "Validation_C_index") %>%
+    mutate(Model = factor(Model, levels = c("Baseline model", "Imaging-added model")))
+  
+  # Panel B: validation C-index comparison.
+  p_B <- ggplot(cindex_long, aes(x = Model, y = Validation_C_index, fill = Model)) +
+    geom_boxplot(width = 0.48, outlier.shape = NA, alpha = 0.92, linewidth = 0.40) +
+    geom_jitter(aes(color = Model), width = 0.10, alpha = 0.28, size = 0.65, stroke = 0) +
+    scale_fill_manual(values = c("Baseline model" = col_base, "Imaging-added model" = col_spine)) +
+    scale_color_manual(values = c("Baseline model" = col_base, "Imaging-added model" = col_spine)) +
+    labs(
+      title = "Validation C-index",
+      subtitle = paste0("Median: ", sprintf("%.3f", median_c_base), " vs ", sprintf("%.3f", median_c_img)),
+      x = NULL,
+      y = "C-index"
+    ) +
+    theme_nature(base_size = 8.0) +
+    theme(
+      legend.position = "none",
+      axis.text.x = element_text(angle = 18, hjust = 1)
+    )
+  
+  # Panel C: Delta C-index distribution.
+  p_C <- ggplot(cv_fold_plot, aes(x = Delta_C_index)) +
+    geom_histogram(aes(y = after_stat(density)), bins = 24, fill = col_hist_fill, color = "white", linewidth = 0.25) +
+    geom_density(color = col_spine, linewidth = 0.85, na.rm = TRUE) +
+    geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.45) +
+    geom_vline(xintercept = median_delta_c, color = col_spine, linewidth = 0.75) +
+    labs(
+      title = expression(Delta*"C-index distribution"),
+      subtitle = paste0(
+        "Median Δ = ", sprintf("%.3f", median_delta_c),
+        "; improved in ", scales::percent(prop_c_improve, accuracy = 0.1), " of folds"
+      ),
+      x = expression(Delta*"C-index (imaging-added - base)"),
+      y = "Density"
+    ) +
+    theme_nature(base_size = 10)
+  
+  main_text_figure_1x3 <- p_KM | p_B | p_C
+  main_text_figure_1x3 <- main_text_figure_1x3 +
+    plot_annotation(
+      title = "Incremental prognostic value for EDSS progression in NMOSD",
+      subtitle = "Full-cohort apparent risk stratification and repeated stratified internal cross-validation",
+      theme = theme(
+        plot.title = element_text(size = 13.0, face = "bold", family = "sans"),
+        plot.subtitle = element_text(size = 10.0, family = "sans")
+      )
+    )
+  
+  out_tiff <- file.path(
+    main_text_dir,
+    paste0(safe_filename(task_id_use), "_main_text_1x3_apparent_KM_Cindex_DeltaCindex_nominalP.tiff")
+  )
+  
+  ggsave(
+    filename = out_tiff,
+    plot = main_text_figure_1x3,
+    width = 24,
+    height = 7.5,
+    units = "cm",
+    dpi = plot_dpi,
+    device = "tiff",
+    compression = "lzw",
+    bg = "white"
+  )
+  
+  list(plot = main_text_figure_1x3, output_file = out_tiff)
+}
+
+make_main_text_summary_table <- function(cv_summary, apparent_km_summary) {
+  if (nrow(cv_summary) == 0) return(data.frame())
+  
+  cv_part <- cv_summary %>%
+    dplyr::select(
+      Task_ID,
+      Task_label,
+      Median_validation_C_index_base,
+      Median_validation_C_index_spine,
+      Median_validation_delta_C_index,
+      Proportion_validation_C_index_improved_by_spine,
+      Overall_incremental_value_interpretation
+    )
+  
+  km_part <- data.frame()
+  if (exists("apparent_km_summary") && nrow(apparent_km_summary) > 0) {
+    km_part <- apparent_km_summary %>%
+      filter(Model_ID == "Elastic_net_selected_model") %>%
+      dplyr::select(
+        Task_ID,
+        N_subjects,
+        N_events,
+        N_low,
+        N_high,
+        Events_low,
+        Events_high,
+        Event_rate_low,
+        Event_rate_high,
+        Median_followup_year_low,
+        Median_followup_year_high,
+        Apparent_HR_high_vs_low,
+        Apparent_HR_95CI_lower,
+        Apparent_HR_95CI_upper,
+        Apparent_Cox_p,
+        Apparent_Logrank_p,
+        Apparent_direction_consistent,
+        Apparent_direction_interpretation,
+        Elastic_net_selected_predictors
+      )
+  }
+  
+  out <- cv_part %>%
+    left_join(km_part, by = "Task_ID") %>%
+    mutate(
+      Followup_time_unit = "year",
+      Apparent_HR_95CI = ifelse(
+        is.na(Apparent_HR_high_vs_low),
+        "NA",
+        paste0(
+          sprintf("%.2f", Apparent_HR_high_vs_low),
+          " (",
+          sprintf("%.2f", Apparent_HR_95CI_lower),
+          "-",
+          sprintf("%.2f", Apparent_HR_95CI_upper),
+          ")"
+        )
+      ),
+      Apparent_Cox_p_formatted = vapply(Apparent_Cox_p, format_p, character(1)),
+      Apparent_Logrank_p_formatted = vapply(Apparent_Logrank_p, format_p, character(1)),
+      Median_validation_C_index_base = round(Median_validation_C_index_base, 3),
+      Median_validation_C_index_spine = round(Median_validation_C_index_spine, 3),
+      Median_validation_delta_C_index = round(Median_validation_delta_C_index, 3),
+      Proportion_validation_C_index_improved_by_spine = round(Proportion_validation_C_index_improved_by_spine, 3),
+      Event_rate_low = round(Event_rate_low, 3),
+      Event_rate_high = round(Event_rate_high, 3),
+      Median_followup_year_low = round(Median_followup_year_low, 2),
+      Median_followup_year_high = round(Median_followup_year_high, 2)
+    ) %>%
+    dplyr::select(
+      Task_ID,
+      Task_label,
+      N_subjects,
+      N_events,
+      N_low,
+      N_high,
+      Events_low,
+      Events_high,
+      Event_rate_low,
+      Event_rate_high,
+      Median_followup_year_low,
+      Median_followup_year_high,
+      Apparent_HR_95CI,
+      Apparent_Cox_p_formatted,
+      Apparent_Logrank_p_formatted,
+      Median_validation_C_index_base,
+      Median_validation_C_index_spine,
+      Median_validation_delta_C_index,
+      Proportion_validation_C_index_improved_by_spine,
+      Apparent_direction_consistent,
+      Overall_incremental_value_interpretation,
+      Elastic_net_selected_predictors
+    )
+  
+  out
+}
+
+plot_main_text_summary_table <- function(main_text_summary_table,
+                                         main_text_table_dir,
+                                         plot_dpi = 600) {
+  if (nrow(main_text_summary_table) == 0) {
+    return(list(plot = NULL, output_file = NA_character_))
+  }
+  
+  table_plot_df <- main_text_summary_table %>%
+    mutate(
+      Task = case_when(
+        Task_ID == "NMOSD_EDSS_Progress" ~ "NMOSD\nEDSS progression",
+        Task_ID == "MS_EDSS_Progress" ~ "MS\nEDSS progression",
+        Task_ID == "MOGAD_EDSS_Progress" ~ "MOGAD\nEDSS progression",
+        Task_ID == "MS_SPMS_conversion" ~ "MS\nSPMS conversion",
+        TRUE ~ Task_label
+      ),
+      HR = Apparent_HR_95CI,
+      `Cox P` = Apparent_Cox_p_formatted,
+      `Median C-index base` = sprintf("%.3f", Median_validation_C_index_base),
+      `Median C-index imaging-added` = sprintf("%.3f", Median_validation_C_index_spine),
+      `Median ΔC-index` = sprintf("%.3f", Median_validation_delta_C_index),
+      `Improved folds` = scales::percent(Proportion_validation_C_index_improved_by_spine, accuracy = 0.1)
+    ) %>%
+    dplyr::select(
+      Task,
+      HR,
+      `Cox P`,
+      `Median C-index base`,
+      `Median C-index imaging-added`,
+      `Median ΔC-index`,
+      `Improved folds`
+    )
+  
+  table_long <- table_plot_df %>%
+    mutate(Row = row_number()) %>%
+    pivot_longer(cols = -Row, names_to = "Column", values_to = "Value") %>%
+    mutate(
+      Column = factor(Column, levels = names(table_plot_df)),
+      Row_plot = max(Row) - Row + 1
+    )
+  
+  header_df <- data.frame(
+    Column = factor(names(table_plot_df), levels = names(table_plot_df)),
+    Row_plot = max(table_long$Row_plot) + 1,
+    Value = names(table_plot_df)
+  )
+  
+  p <- ggplot() +
+    geom_tile(
+      data = table_long,
+      aes(x = Column, y = Row_plot),
+      fill = "white",
+      color = "grey85",
+      linewidth = 0.22
+    ) +
+    geom_tile(
+      data = header_df,
+      aes(x = Column, y = Row_plot),
+      fill = "grey92",
+      color = "grey80",
+      linewidth = 0.22
+    ) +
+    geom_text(
+      data = table_long,
+      aes(x = Column, y = Row_plot, label = Value),
+      size = 3.0,
+      lineheight = 0.9,
+      color = col_text_dark
+    ) +
+    geom_text(
+      data = header_df,
+      aes(x = Column, y = Row_plot, label = Value),
+      size = 2.5,
+      fontface = "bold",
+      lineheight = 0.9,
+      color = col_text_dark
+    ) +
+    scale_y_continuous(expand = expansion(mult = c(0.02, 0.02))) +
+    labs(
+      title = "Summary of incremental prognostic value across all prespecified tasks",
+      subtitle = "Nominal P values are reported; no FDR correction is applied in this version",
+      x = NULL,
+      y = NULL
+    ) +
+    theme_void(base_size = 8) +
+    theme(
+      plot.title = element_text(size = 10.5, face = "bold", hjust = 0, margin = margin(b = 4)),
+      plot.subtitle = element_text(size = 8, hjust = 0, margin = margin(b = 6)),
+      plot.margin = margin(6, 6, 6, 6)
+    )
+  
+  out_tiff <- file.path(main_text_table_dir, "Main_text_summary_table_all_tasks_nominalP.tiff")
+  ggsave(
+    filename = out_tiff,
+    plot = p,
+    width = 24,
+    height = 6.8,
+    units = "cm",
+    dpi = plot_dpi,
+    device = "tiff",
+    compression = "lzw",
+    bg = "white"
+  )
+  
+  list(plot = p, output_file = out_tiff)
+}
+
+
+# ============================================================
+# 11. Generate internal-CV plots and full-cohort apparent KM results
+# ============================================================
+
+# Optional: uncomment the next line if you want supplementary 2x2 internal-CV figures for every task.
+# plot_nature_main_figures(all_cv_results, cv_summary, nature_plot_dir)
+
+apparent_km_summary <- data.frame()
+apparent_km_data_used <- data.frame()
+apparent_km_final_coefficients <- data.frame()
+apparent_km_elastic_net_coefficients <- data.frame()
+main_text_figure_summary <- data.frame()
+
+apparent_model_specs <- data.frame(
+  Model_ID = c("Base_model", "Elastic_net_selected_model"),
+  Model_label = c("Baseline model", "Elastic-net-selected model"),
+  stringsAsFactors = FALSE
+)
+
+for (task in analysis_tasks) {
+  for (model_i in seq_len(nrow(apparent_model_specs))) {
+    current_model_id <- apparent_model_specs$Model_ID[model_i]
+    current_model_label <- apparent_model_specs$Model_label[model_i]
+    
+    apparent_result <- tryCatch(
+      fit_apparent_km_for_task_model(
+        task = task,
+        model_id = current_model_id,
+        model_label = current_model_label
+      ),
+      error = function(e) {
+        warning(paste0(
+          "Full-cohort apparent KM analysis failed: ",
+          task$Task_ID,
+          " - ",
+          current_model_id,
+          "; error: ",
+          conditionMessage(e)
+        ))
+        NULL
+      }
+    )
+    
+    if (!is.null(apparent_result)) {
+      apparent_km_summary <- bind_rows(apparent_km_summary, apparent_result$summary)
+      apparent_km_data_used <- bind_rows(apparent_km_data_used, apparent_result$data_used)
+      apparent_km_final_coefficients <- bind_rows(apparent_km_final_coefficients, apparent_result$final_coefficient_table)
+      if (!is.null(apparent_result$elastic_net_full_coefficient_table) && nrow(apparent_result$elastic_net_full_coefficient_table) > 0) {
+        apparent_km_elastic_net_coefficients <- bind_rows(
+          apparent_km_elastic_net_coefficients,
+          apparent_result$elastic_net_full_coefficient_table
+        )
+      }
+    }
+  }
+}
+
+# ============================================================
+# 12. Nominal-P apparent KM figure output, NMOSD 1x3 main figure, and all-task table
+# ============================================================
+# Notes:
+# 1. Apparent_Cox_p and Apparent_Logrank_p are nominal, unadjusted P values.
+# 2. No FDR correction is applied in this version.
+# 3. Detailed main-text visualization is generated only for the primary positive task:
+#    NMOSD_EDSS_Progress.
+# 4. All prespecified tasks are summarized in a main-text table and an Excel sheet.
+
+main_text_summary_table <- data.frame()
+main_text_table_figure_summary <- data.frame()
+
+if (exists("apparent_km_summary") && nrow(apparent_km_summary) > 0) {
+  apparent_km_summary <- apparent_km_summary %>%
+    mutate(
+      Apparent_direction_consistent = case_when(
+        is.na(Apparent_HR_high_vs_low) ~ NA,
+        Apparent_HR_high_vs_low > 1 & Event_rate_high > Event_rate_low ~ TRUE,
+        TRUE ~ FALSE
+      ),
+      Apparent_direction_interpretation = case_when(
+        is.na(Apparent_HR_high_vs_low) ~ "HR unavailable",
+        Apparent_HR_high_vs_low > 1 & Event_rate_high > Event_rate_low ~
+          "Clinically consistent: high-risk group had higher event risk",
+        Apparent_HR_high_vs_low < 1 | Event_rate_high < Event_rate_low ~
+          "Directionally inconsistent: low-risk group had higher event risk",
+        TRUE ~ "Unclear"
+      )
+    )
+  
+  elastic_apparent_plot_by_task <- list()
+  
+  for (row_i in seq_len(nrow(apparent_km_summary))) {
+    summary_row <- apparent_km_summary[row_i, , drop = FALSE]
+    plot_result <- tryCatch(
+      plot_apparent_km_from_data(
+        data_used = apparent_km_data_used,
+        summary_row = summary_row,
+        apparent_km_dir = apparent_km_dir,
+        plot_dpi = analysis_settings$plot_dpi
+      ),
+      error = function(e) {
+        warning(paste0(
+          "Full-cohort apparent KM plot failed: ",
+          summary_row$Task_ID[1],
+          " - ",
+          summary_row$Model_ID[1],
+          "; error: ",
+          conditionMessage(e)
+        ))
+        NULL
+      }
+    )
+    
+    if (!is.null(plot_result)) {
+      apparent_km_summary$Output_file[row_i] <- plot_result$output_file
+      cat("
+Full-cohort apparent KM outputs saved:
+")
+      cat(plot_result$output_file, "
+")
+      
+      if (summary_row$Model_ID[1] == "Elastic_net_selected_model") {
+        elastic_apparent_plot_by_task[[summary_row$Task_ID[1]]] <- plot_result$plot
+      }
+    }
+  }
+  
+  # Generate the main-text 1 x 3 figure for NMOSD EDSS progression only.
+  primary_task_id <- "NMOSD_EDSS_Progress"
+  if (primary_task_id %in% names(elastic_apparent_plot_by_task)) {
+    main_text_result <- tryCatch(
+      plot_main_text_1x3_with_apparent_km(
+        apparent_km_plot = elastic_apparent_plot_by_task[[primary_task_id]],
+        all_cv_results = all_cv_results,
+        task_id_use = primary_task_id,
+        main_text_dir = main_text_dir,
+        plot_dpi = analysis_settings$plot_dpi
+      ),
+      error = function(e) {
+        warning(paste0("Main-text 1 x 3 plot failed: ", primary_task_id, "; error: ", conditionMessage(e)))
+        NULL
+      }
+    )
+    
+    if (!is.null(main_text_result)) {
+      main_text_figure_summary <- bind_rows(
+        main_text_figure_summary,
+        data.frame(
+          Task_ID = primary_task_id,
+          Figure_type = "One-row three-panel main-text figure with elastic-net full-cohort apparent KM, validation C-index, and delta C-index",
+          Output_file = main_text_result$output_file,
+          stringsAsFactors = FALSE
+        )
+      )
+      cat("\nMain-text 1 x 3 plot saved to:\n")
+      cat(main_text_result$output_file, "\n")
+    }
+  }
+  
+  # Summarize all tasks for the main text or supplement.
+  main_text_summary_table <- make_main_text_summary_table(
+    cv_summary = cv_summary,
+    apparent_km_summary = apparent_km_summary
+  )
+  
+  main_text_summary_table_xlsx <- file.path(
+    main_text_table_dir,
+    "Main_text_summary_table_all_tasks_nominalP.xlsx"
+  )
+  writexl::write_xlsx(
+    list(Main_text_summary_table_all_tasks = main_text_summary_table),
+    path = main_text_summary_table_xlsx
+  )
+  cat("\nAll-task summary Excel workbook saved to:\n")
+  cat(main_text_summary_table_xlsx, "\n")
+  
+  table_plot_result <- tryCatch(
+    plot_main_text_summary_table(
+      main_text_summary_table = main_text_summary_table,
+      main_text_table_dir = main_text_table_dir,
+      plot_dpi = analysis_settings$plot_dpi
+    ),
+    error = function(e) {
+      warning(paste0("All-task summary TIFF plot failed: ", conditionMessage(e)))
+      NULL
+    }
+  )
+  
+  if (!is.null(table_plot_result) && !is.na(table_plot_result$output_file)) {
+    main_text_table_figure_summary <- data.frame(
+      Table_type = "All-task main-text summary table; nominal P values; no FDR correction",
+      Output_file = table_plot_result$output_file,
+      Excel_file = main_text_summary_table_xlsx,
+      stringsAsFactors = FALSE
+    )
+    cat("\nAll-task summary TIFF saved to:\n")
+    cat(table_plot_result$output_file, "\n")
+  }
+}
+
+# Refresh formatted per-fold results without FDR-adjusted columns.
+if (exists("all_cv_results") && nrow(all_cv_results) > 0) {
+  cv_results_formatted <- all_cv_results %>% mutate(across(where(is.numeric), ~ round(.x, 5)))
+}
+
+# ============================================================
+# 13. Save Excel results
+# ============================================================
+
+out_xlsx <- file.path(out_dir, "Internal_CV_no_relapse_AgeSexEDSS_elastic_net_full_cohort_apparent_KM_HR_nominalP_results_followup_years.xlsx")
+
+write_xlsx(
+  list(
+    Internal_CV_summary = cv_summary_formatted,
+    Internal_CV_per_fold = cv_results_formatted,
+    OOF_validation_predictions = oof_predictions_formatted,
+    Apparent_KM_summary = apparent_km_summary,
+    Apparent_KM_data_used = apparent_km_data_used,
+    Apparent_KM_final_model_coefficients = apparent_km_final_coefficients,
+    Apparent_KM_elastic_net_coefficients = apparent_km_elastic_net_coefficients,
+    Main_text_summary_table_all_tasks = main_text_summary_table,
+    Main_text_figure = main_text_figure_summary,
+    Main_text_table_figure = main_text_table_figure_summary,
+    Indicator_guide = indicator_guide,
+    Elastic_net_selection_frequency = elastic_net_selection_frequency,
+    CV_status_summary = cv_status_summary,
+    CV_status_detail = all_cv_status
+  ),
+  out_xlsx
+)
+
+cat("\n============================================================\n")
+cat("Analysis complete.\n")
+cat("Excel results saved to:\n")
+cat(out_xlsx, "\n")
+cat("\nNature-style main figure directory:\n")
+cat(nature_plot_dir, "\n")
+cat("\nFull-cohort apparent KM directory:\n")
+cat(apparent_km_dir, "\n")
+cat("\nMain-text 1 x 4 figure directory:\n")
+cat(main_text_dir, "\n")
+cat("============================================================\n")
+
+
+
+# ============================================================
+# 14. Requested manuscript figures without source()
+#     This section directly uses objects generated above:
+#     all_cv_results, cv_summary, apparent_km_summary,
+#     apparent_km_data_used, and main_text_dir.
+# ============================================================
+
+fmt_p_equal <- function(p) {
+  p_txt <- format_p(p)
+  ifelse(grepl("^<", p_txt), p_txt, paste0("= ", p_txt))
+}
+
+pretty_task_label <- function(task_id_use) {
+  dplyr::case_when(
+    task_id_use == "NMOSD_EDSS_Progress" ~ "NMOSD-EDSS Progress",
+    task_id_use == "MS_EDSS_Progress" ~ "MS-EDSS Progress",
+    task_id_use == "MS_SPMS_conversion" ~ "MS-SPMS Conversion",
+    TRUE ~ as.character(task_id_use)
+  )
+}
+
+plot_apparent_km_compact_panel_requested <- function(data_used,
+                                                     summary_row,
+                                                     show_legend = TRUE,
+                                                     show_y_axis = TRUE,
+                                                     show_x_title = TRUE) {
+  task_id_use <- summary_row$Task_ID[1]
+  model_id <- summary_row$Model_ID[1]
+  
+  tmp <- data_used %>%
+    dplyr::filter(Task_ID == task_id_use, Model_ID == model_id) %>%
+    dplyr::mutate(
+      Followup_time = as.numeric(Followup_time),
+      Event = as.numeric(Event),
+      Risk_group = factor(Risk_group, levels = c("Low risk", "High risk"))
+    ) %>%
+    dplyr::filter(
+      !is.na(Followup_time),
+      Followup_time > 0,
+      Event %in% c(0, 1),
+      !is.na(Risk_group)
+    )
+  
+  if (nrow(tmp) == 0) {
+    stop(paste0(task_id_use, " - ", model_id, ": no data available for KM plotting."))
+  }
+  
+  km_formula <- as.formula("Surv(Followup_time, Event) ~ Risk_group")
+  km_fit <- survival::survfit(km_formula, data = tmp)
+  km_df <- survfit_to_df(km_fit)
+  
+  km_df$Risk_group <- ifelse(
+    grepl("High risk", km_df$strata, ignore.case = TRUE),
+    "High risk",
+    "Low risk"
+  )
+  km_df$Risk_group <- factor(
+    km_df$Risk_group,
+    levels = c("Low risk", "High risk")
+  )
+  
+  time_range <- range(km_df$time, na.rm = TRUE)
+  time_span <- diff(time_range)
+  if (!is.finite(time_span) || time_span <= 0) time_span <- 1
+  
+  # Use the same data coordinate for the left edge of the log-rank p label and manual legend.
+  # This avoids differences caused by ggplot legend padding and key widths.
+  left_x <- time_range[1] + 0.015 * time_span
+  p_text_y <- 0.125
+  legend_y <- 0.055
+  legend_key_length <- 0.075 * time_span
+  legend_text_gap <- 0.014 * time_span
+  low_text_x <- left_x + legend_key_length + legend_text_gap
+  high_key_x <- left_x + 0.39 * time_span
+  high_text_x <- high_key_x + legend_key_length + legend_text_gap
+  
+  p <- ggplot2::ggplot(
+    km_df,
+    ggplot2::aes(x = time, y = surv, color = Risk_group)
+  ) +
+    ggplot2::geom_step(linewidth = 0.85) +
+    ggplot2::scale_color_manual(
+      values = c("Low risk" = col_base, "High risk" = col_spine),
+      guide = "none"
+    ) +
+    ggplot2::scale_x_continuous(
+      expand = ggplot2::expansion(mult = c(0.02, 0.02))
+    ) +
+    ggplot2::scale_y_continuous(
+      limits = c(0, 1),
+      breaks = c(0, 0.25, 0.50, 0.75, 1.00),
+      labels = scales::percent_format(accuracy = 1),
+      expand = ggplot2::expansion(mult = c(0, 0.01))
+    ) +
+    ggplot2::labs(
+      title = pretty_task_label(task_id_use),
+      x = "Follow-up time (years)",
+      y = "Survival probability",
+      color = NULL
+    ) +
+    ggplot2::annotate(
+      "text",
+      x = left_x,
+      y = p_text_y,
+      hjust = 0,
+      vjust = 0,
+      size = 2.0,
+      fontface = "plain",
+      colour = col_text_dark,
+      label = paste0(
+        "log-rank p ",
+        fmt_p_equal(summary_row$Apparent_Logrank_p[1])
+      )
+    ) +
+    theme_nature(base_size = 6.8) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(
+        size = 7.3,
+        face = "plain",
+        hjust = 0,
+        margin = ggplot2::margin(b = 1.2)
+      ),
+      plot.subtitle = ggplot2::element_blank(),
+      legend.position = "none",
+      axis.title = ggplot2::element_text(size = 6.5),
+      axis.text = ggplot2::element_text(size = 6.1),
+      axis.title.y = if (show_y_axis) {
+        ggplot2::element_text(margin = ggplot2::margin(r = 2))
+      } else {
+        ggplot2::element_blank()
+      },
+      axis.text.y = if (show_y_axis) {
+        ggplot2::element_text(
+          size = y_axis_tick_size,
+          family = y_axis_tick_family,
+          face = y_axis_tick_face,
+          colour = y_axis_tick_colour
+        )
+      } else {
+        ggplot2::element_blank()
+      },
+      axis.ticks.y = if (show_y_axis) {
+        ggplot2::element_line(linewidth = 0.25)
+      } else {
+        ggplot2::element_blank()
+      },
+      axis.line.y = if (show_y_axis) {
+        ggplot2::element_line(linewidth = 0.30)
+      } else {
+        ggplot2::element_blank()
+      },
+      axis.title.x = if (show_x_title) {
+        ggplot2::element_text(margin = ggplot2::margin(t = 1.5))
+      } else {
+        ggplot2::element_blank()
+      },
+      plot.margin = ggplot2::margin(1.5, 2.5, 1.5, 2.0)
+    )
+  
+  # Align the first manual legend segment with the log-rank p label at left_x.
+  if (show_legend) {
+    p <- p +
+      ggplot2::annotate(
+        "segment",
+        x = left_x,
+        xend = left_x + legend_key_length,
+        y = legend_y,
+        yend = legend_y,
+        linewidth = 0.85,
+        colour = col_base
+      ) +
+      ggplot2::annotate(
+        "text",
+        x = low_text_x,
+        y = legend_y,
+        hjust = 0,
+        vjust = 0.5,
+        size = 2.0,
+        colour = col_text_dark,
+        label = "Low risk"
+      ) +
+      ggplot2::annotate(
+        "segment",
+        x = high_key_x,
+        xend = high_key_x + legend_key_length,
+        y = legend_y,
+        yend = legend_y,
+        linewidth = 0.85,
+        colour = col_spine
+      ) +
+      ggplot2::annotate(
+        "text",
+        x = high_text_x,
+        y = legend_y,
+        hjust = 0,
+        vjust = 0.5,
+        size = 2.0,
+        colour = col_text_dark,
+        label = "High risk"
+      )
+  }
+  
+  p
+}
+
+make_three_task_fullcohort_km_figure_requested <- function(
+    apparent_km_data_used,
+    apparent_km_summary,
+    tasks_to_use = c(
+      "NMOSD_EDSS_Progress",
+      "MS_EDSS_Progress",
+      "MS_SPMS_conversion"
+    ),
+    model_id_use = "Elastic_net_selected_model",
+    out_dir_use,
+    plot_dpi = 600
+) {
+  summary_use <- apparent_km_summary %>%
+    dplyr::filter(
+      Task_ID %in% tasks_to_use,
+      Model_ID == model_id_use
+    ) %>%
+    dplyr::mutate(Task_ID = factor(Task_ID, levels = tasks_to_use)) %>%
+    dplyr::arrange(Task_ID)
+  
+  if (nrow(summary_use) == 0) {
+    stop("No apparent KM summary rows found for requested tasks/model.")
+  }
+  
+  plot_list <- vector("list", nrow(summary_use))
+  
+  for (i in seq_len(nrow(summary_use))) {
+    plot_list[[i]] <- plot_apparent_km_compact_panel_requested(
+      data_used = apparent_km_data_used,
+      summary_row = summary_use[i, , drop = FALSE],
+      
+      # Display a separate legend in each panel.
+      show_legend = TRUE,
+      
+      # Display the complete y-axis and its title in every panel.
+      show_y_axis = TRUE,
+      
+      # Show the x-axis title only in the center panel as a shared title.
+      show_x_title = (i == ceiling(nrow(summary_use) / 2))
+    )
+  }
+  
+  combined_plot <- patchwork::wrap_plots(
+    plotlist = plot_list,
+    nrow = 1,
+    widths = rep(1, length(plot_list)),
+    guides = "keep"
+  )
+  
+  out_tiff <- file.path(
+    out_dir_use,
+    "Three_tasks_full_cohort_apparent_KM_Combined_model.tiff"
+  )
+  
+  ggplot2::ggsave(
+    filename = out_tiff,
+    plot = combined_plot,
+    width = 15,
+    height = 3.5,
+    units = "cm",
+    dpi = plot_dpi,
+    device = "tiff",
+    compression = "lzw",
+    bg = "white"
+  )
+  
+  list(plot = combined_plot, output_file = out_tiff)
+}
+
+make_validation_cindex_panel_requested <- function(cv_fold_plot, task_label_use) {
+  p_cindex <- tryCatch(
+    stats::wilcox.test(
+      cv_fold_plot$Validation_C_index_spine_added,
+      cv_fold_plot$Validation_C_index_base,
+      paired = TRUE
+    )$p.value,
+    error = function(e) NA_real_
+  )
+  
+  cindex_long <- data.frame(
+    `Baseline model` = cv_fold_plot$Validation_C_index_base,
+    `Combined model` = cv_fold_plot$Validation_C_index_spine_added,
+    check.names = FALSE
+  ) %>%
+    tidyr::pivot_longer(
+      cols = c("Baseline model", "Combined model"),
+      names_to = "Model",
+      values_to = "Validation_C_index"
+    ) %>%
+    dplyr::mutate(
+      Model = factor(Model, levels = c("Baseline model", "Combined model"))
+    )
+  
+  y_top <- max(cindex_long$Validation_C_index, na.rm = TRUE)
+  y_bottom <- min(cindex_long$Validation_C_index, na.rm = TRUE)
+  
+  p <- ggplot2::ggplot(
+    cindex_long,
+    ggplot2::aes(x = Model, y = Validation_C_index, fill = Model)
+  ) +
+    ggplot2::geom_boxplot(
+      width = 0.48,
+      outlier.shape = NA,
+      alpha = 0.92,
+      linewidth = 0.32
+    ) +
+    ggplot2::geom_jitter(
+      ggplot2::aes(color = Model),
+      width = 0.10,
+      alpha = 0.28,
+      size = 0.45,
+      stroke = 0
+    ) +
+    ggplot2::scale_fill_manual(
+      values = c("Baseline model" = col_base, "Combined model" = col_spine)
+    ) +
+    ggplot2::scale_color_manual(
+      values = c("Baseline model" = col_base, "Combined model" = col_spine)
+    ) +
+    ggplot2::annotate(
+      "segment",
+      x = 1,
+      xend = 2,
+      y = y_top + 0.03,
+      yend = y_top + 0.03,
+      linewidth = 0.32
+    ) +
+    ggplot2::annotate(
+      "segment",
+      x = 1,
+      xend = 1,
+      y = y_top + 0.015,
+      yend = y_top + 0.03,
+      linewidth = 0.32
+    ) +
+    ggplot2::annotate(
+      "segment",
+      x = 2,
+      xend = 2,
+      y = y_top + 0.015,
+      yend = y_top + 0.03,
+      linewidth = 0.32
+    ) +
+    ggplot2::annotate(
+      "text",
+      x = 1.5,
+      y = y_top + 0.140,
+      label = paste0("P ", fmt_p_equal(p_cindex)),
+      size = 2.8
+    ) +
+    ggplot2::labs(
+      title = "Validation C-index",
+      subtitle = task_label_use,
+      x = NULL,
+      y = "C-index"
+    ) +
+    ggplot2::coord_cartesian(ylim = c(y_bottom, y_top + 0.170)) +
+    theme_nature(base_size = 8.0) +
+    ggplot2::theme(
+      legend.position = "none",
+      axis.text.x = ggplot2::element_text(
+        angle = 15,
+        hjust = 1,
+        size = 6.8,
+        colour = "#000000",
+        margin = ggplot2::margin(t = 2.5)
+      ),
+      plot.title = ggplot2::element_text(
+        size = 8.2,
+        face = "bold",
+        margin = ggplot2::margin(b = 0)
+      ),
+      # Move the NMOSD EDSS progression label closer to the title,
+      # increasing the space between the label and the p-value above the plot.
+      plot.subtitle = ggplot2::element_text(
+        size = 6.8,
+        margin = ggplot2::margin(t = -1.5, b = 5.0)
+      )
+    )
+  
+  p
+}
+
+make_delta_cindex_panel_requested <- function(cv_fold_plot, task_label_use) {
+  delta_vec <- cv_fold_plot$Validation_C_index_spine_added -
+    cv_fold_plot$Validation_C_index_base
+  
+  delta_vec_finite <- delta_vec[is.finite(delta_vec)]
+  
+  if (length(delta_vec_finite) == 0) {
+    median_delta_c <- NA_real_
+    prop_c_improve <- NA_real_
+    x_data_range <- c(-0.05, 0.05)
+    density_max <- 1
+  } else {
+    median_delta_c <- stats::median(delta_vec_finite, na.rm = TRUE)
+    prop_c_improve <- mean(delta_vec_finite > 0, na.rm = TRUE)
+    
+    # Always include zero in the displayed x-range so that the dashed
+    # reference line remains visible even when all delta values have
+    # the same sign.
+    x_data_range <- range(c(delta_vec_finite, 0), na.rm = TRUE)
+    
+    if (length(delta_vec_finite) >= 2 &&
+        length(unique(delta_vec_finite)) >= 2) {
+      dens_obj <- stats::density(delta_vec_finite, na.rm = TRUE)
+      density_max <- max(dens_obj$y, na.rm = TRUE)
+    } else {
+      density_max <- 1
+    }
+  }
+  
+  x_span <- diff(x_data_range)
+  if (!is.finite(x_span) || x_span <= 0) {
+    x_span <- max(abs(x_data_range), 0.05)
+  }
+  
+  # Put the annotation immediately to the right of the blue median line.
+  # Extra room is added only on the right so that all three lines remain
+  # visible while the overall figure width stays unchanged.
+  median_for_position <- ifelse(is.finite(median_delta_c), median_delta_c, mean(x_data_range))
+  x_text <- median_for_position + 0.035 * x_span
+  
+  x_limits <- c(
+    x_data_range[1] - 0.12 * x_span,
+    max(
+      x_data_range[2] + 0.12 * x_span,
+      median_for_position + 0.62 * x_span
+    )
+  )
+  
+  # Reserve a compact annotation area above the density curve.
+  y_upper <- max(density_max * 1.30, 3.0)
+  y_text <- y_upper * 0.83
+  
+  median_label <- ifelse(
+    is.na(median_delta_c),
+    "Median = NA",
+    paste0("Median = ", sprintf("%.3f", median_delta_c))
+  )
+  
+  improve_label <- ifelse(
+    is.na(prop_c_improve),
+    "NA of folds",
+    paste0(scales::percent(prop_c_improve, accuracy = 0.1), " of folds")
+  )
+  
+  p <- ggplot2::ggplot(
+    data.frame(Delta_C_index = delta_vec),
+    ggplot2::aes(x = Delta_C_index)
+  ) +
+    ggplot2::geom_histogram(
+      ggplot2::aes(y = after_stat(density)),
+      bins = 24,
+      fill = col_hist_fill,
+      color = "white",
+      linewidth = 0.22,
+      na.rm = TRUE
+    ) +
+    ggplot2::geom_density(
+      color = col_spine,
+      linewidth = 0.65,
+      na.rm = TRUE
+    ) +
+    ggplot2::annotate(
+      "segment",
+      x = 0,
+      xend = 0,
+      y = 0,
+      yend = y_upper,
+      linetype = "dashed",
+      linewidth = 0.35,
+      colour = "#000000"
+    ) +
+    ggplot2::annotate(
+      "segment",
+      x = median_delta_c,
+      xend = median_delta_c,
+      y = 0,
+      yend = y_upper,
+      linewidth = 0.55,
+      colour = col_spine
+    ) +
+    ggplot2::annotate(
+      "text",
+      x = x_text,
+      y = y_text,
+      vjust = 0.5,
+      hjust = 0,
+      size = 2.05,
+      lineheight = 0.78,
+      colour = col_text_dark,
+      label = paste0(
+        median_label,
+        "\nImproved in",
+        "\n",
+        improve_label
+      )
+    ) +
+    ggplot2::labs(
+      title = expression(bold(Delta * "C-index")),
+      subtitle = task_label_use,
+      x = expression(Delta * "C-index"),
+      y = "Density"
+    ) +
+    ggplot2::scale_x_continuous(
+      limits = x_limits,
+      expand = ggplot2::expansion(mult = c(0, 0))
+    ) +
+    ggplot2::coord_cartesian(
+      ylim = c(0, y_upper),
+      clip = "on"
+    ) +
+    theme_nature(base_size = 8.0) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(size = 8.2, face = "bold"),
+      plot.subtitle = ggplot2::element_text(size = 6.8),
+      axis.title.x = ggplot2::element_text(
+        size = 7.3,
+        face = "bold",
+        vjust = 1,
+        margin = ggplot2::margin(t = -5)
+      ),
+      axis.title.y = ggplot2::element_text(
+        size = 7.3,
+        margin = ggplot2::margin(r = 3)
+      ),
+      axis.text.x = ggplot2::element_text(
+        size = 6.8,
+        colour = col_text_dark,
+        face = "plain",
+        margin = ggplot2::margin(t = 2.5)
+      ),
+      plot.margin = ggplot2::margin(3, 2, -2, 2)
+    )
+  
+  p
+}
+
+make_consistency_summary_panel_requested <- function(cv_summary_row, task_label_use) {
+  summary_plot_df <- data.frame(
+    Metric = c(
+      "Validation C-index improved",
+      "Training AIC improved",
+      "Training LRT P < 0.05",
+      "High-risk event rate > low-risk"
+    ),
+    Value = c(
+      cv_summary_row$Proportion_validation_C_index_improved_by_spine[1],
+      cv_summary_row$Proportion_train_AIC_improved_by_spine[1],
+      cv_summary_row$Proportion_train_LRT_p_lt_0.05[1],
+      cv_summary_row$Proportion_spine_event_rate_high_gt_low[1]
+    )
+  ) %>%
+    dplyr::mutate(
+      Metric = factor(Metric, levels = rev(Metric)),
+      Value_label = dplyr::if_else(
+        is.na(Value),
+        "NA",
+        scales::percent(Value, accuracy = 0.1)
+      )
+    )
+  
+  # Place all percentages in a separate, left-aligned label column to the
+  # right of the 100% point. This prevents 100.0% from overlapping the circle.
+  label_x <- 1.07
+  
+  p <- ggplot2::ggplot(
+    summary_plot_df,
+    ggplot2::aes(x = Value, y = Metric)
+  ) +
+    ggplot2::geom_segment(
+      ggplot2::aes(
+        x = 0,
+        xend = Value,
+        y = Metric,
+        yend = Metric
+      ),
+      linewidth = 0.55,
+      color = "#000000",
+      na.rm = TRUE
+    ) +
+    ggplot2::geom_point(
+      size = 2.4,
+      color = col_spine,
+      na.rm = TRUE
+    ) +
+    ggplot2::geom_text(
+      ggplot2::aes(
+        x = label_x,
+        label = Value_label
+      ),
+      hjust = 0,
+      size = 2.15,
+      colour = col_text_dark,
+      na.rm = TRUE
+    ) +
+    ggplot2::scale_x_continuous(
+      limits = c(0, 1.30),
+      breaks = c(0, 0.5, 1.0),
+      labels = scales::percent_format(accuracy = 1),
+      expand = ggplot2::expansion(mult = c(0, 0))
+    ) +
+    ggplot2::labs(
+      title = "Consistency summary",
+      subtitle = task_label_use,
+      x = "Proportion of folds",
+      y = NULL
+    ) +
+    theme_nature(base_size = 8.0) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(size = 8.2, face = "bold"),
+      plot.subtitle = ggplot2::element_text(size = 6.8),
+      axis.text.y = ggplot2::element_text(
+        size = y_axis_tick_size,
+        family = y_axis_tick_family,
+        face = y_axis_tick_face,
+        colour = y_axis_tick_colour
+      ),
+      axis.title.x = ggplot2::element_text(
+        size = 7.3,
+        vjust = 1,
+        colour = col_text_dark,
+        margin = ggplot2::margin(t = -5)
+      ),
+      axis.text.x = ggplot2::element_text(
+        size = 6.8,
+        colour = col_text_dark,
+        face = "plain",
+        margin = ggplot2::margin(t = 2.5)
+      ),
+      plot.margin = ggplot2::margin(3, 2, -2, 2)
+    )
+  
+  p
+}
+
+make_ms_nmosd_incremental_figure_requested <- function(
+    all_cv_results,
+    cv_summary,
+    tasks_to_use = c(
+      "NMOSD_EDSS_Progress",
+      "MS_EDSS_Progress",
+      "MS_SPMS_conversion"
+    ),
+    out_dir_use,
+    plot_dpi = 600
+) {
+  row_plots <- list()
+  
+  for (task_id_use in tasks_to_use) {
+    cv_fold_plot <- all_cv_results %>%
+      dplyr::filter(Task_ID == task_id_use)
+    
+    cv_summary_row <- cv_summary %>%
+      dplyr::filter(Task_ID == task_id_use)
+    
+    if (nrow(cv_fold_plot) == 0 || nrow(cv_summary_row) == 0) {
+      next
+    }
+    
+    task_label_use <- pretty_task_label(task_id_use)
+    
+    p1 <- make_validation_cindex_panel_requested(cv_fold_plot, task_label_use)
+    p2 <- make_delta_cindex_panel_requested(cv_fold_plot, task_label_use)
+    p3 <- make_consistency_summary_panel_requested(cv_summary_row, task_label_use)
+    
+    # Keep three panels for every outcome. Relative widths are adjusted only
+    # within the unchanged 15.5-cm total figure width so that the consistency
+    # labels have sufficient room.
+    row_plots[[length(row_plots) + 1]] <-
+      (p1 | p2 | p3) +
+      patchwork::plot_layout(widths = c(1.00, 1.08, 1.32))
+  }
+  
+  if (length(row_plots) == 0) {
+    stop("No CV results found for requested tasks.")
+  }
+  
+  combined_plot <- patchwork::wrap_plots(plotlist = row_plots, ncol = 1) +
+    patchwork::plot_annotation(
+      title = "Incremental prognostic value of upper cervical spinal cord deviations",
+      subtitle = "Repeated stratified 3-fold internal cross-validation with 100 repeats",
+      theme = ggplot2::theme(
+        plot.title = ggplot2::element_text(size = 9.0, face = "bold"),
+        plot.subtitle = ggplot2::element_text(size = 7.4)
+      )
+    )
+  
+  out_tiff <- file.path(
+    out_dir_use,
+    "MS_NMOSD_validation_Cindex_DeltaCindex_consistency_summary.tiff"
+  )
+  
+  ggplot2::ggsave(
+    filename = out_tiff,
+    plot = combined_plot,
+    width = 15.5,  # total figure width remains unchanged
+    height = 12,
+    units = "cm",
+    dpi = plot_dpi,
+    device = "tiff",
+    compression = "lzw",
+    bg = "white"
+  )
+  
+  
+  list(plot = combined_plot, output_file = out_tiff)
+}
+
+# ------------------------------------------------------------
+# Generate requested manuscript figures
+# ------------------------------------------------------------
+
+requested_figures_dir <- file.path(main_text_dir, "Requested_combined_figures")
+dir.create(requested_figures_dir, recursive = TRUE, showWarnings = FALSE)
+
+three_km_result <- make_three_task_fullcohort_km_figure_requested(
+  apparent_km_data_used = apparent_km_data_used,
+  apparent_km_summary = apparent_km_summary,
+  tasks_to_use = c(
+    "NMOSD_EDSS_Progress",
+    "MS_EDSS_Progress",
+    "MS_SPMS_conversion"
+  ),
+  model_id_use = "Elastic_net_selected_model",
+  out_dir_use = requested_figures_dir,
+  plot_dpi = analysis_settings$plot_dpi
+)
+
+cv_combo_result <- make_ms_nmosd_incremental_figure_requested(
+  all_cv_results = all_cv_results,
+  cv_summary = cv_summary,
+  tasks_to_use = c(
+    "NMOSD_EDSS_Progress",
+    "MS_EDSS_Progress",
+    "MS_SPMS_conversion"
+  ),
+  out_dir_use = requested_figures_dir,
+  plot_dpi = analysis_settings$plot_dpi
+)
+
+cat("\n============================================================\n")
+cat("Requested figure 1 saved to:\n")
+cat(three_km_result$output_file, "\n")
+cat("\nRequested figure 2 saved to:\n")
+cat(cv_combo_result$output_file, "\n")
+cat("============================================================\n")
