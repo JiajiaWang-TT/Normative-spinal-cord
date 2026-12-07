@@ -95,7 +95,7 @@ The current `main` branch contains analysis code and shared R functions. Reprodu
 
 ## Citation
 
-If you use this code, please cite *Charting upper cervical spinal cord normative modeling and its clinical applications*.
+If you use this code, please cite *Upper cervical spinal cord morphometry charts: from population norms to individualized assessment*.
 
 ## License
 
