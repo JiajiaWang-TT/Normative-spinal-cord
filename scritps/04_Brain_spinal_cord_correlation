@@ -1,0 +1,730 @@
+# ============================================================
+#  MUCCA <-> Brain volume partial correlation by disease
+#  Nature-style dot / lollipop scatter plot
+#
+#  Layout: 2 rows x 4 columns
+#  Y-axis: 4 brain regions
+#  X-axis: partial correlation coefficient r
+#  Label: FDR-corrected significance
+#  Adjusted for Age + Sex
+#
+#  DLPFC and Cingulate removed
+# ============================================================
+
+rm(list = ls())
+
+library(readxl)
+library(openxlsx)
+library(ggplot2)
+library(stringr)
+library(scales)
+library(grid)
+library(dplyr)
+
+# ===================== Paths =====================
+
+brain_file <- file.path("data", "brain_zscores.xlsx")
+
+spine_file <- file.path("data", "spine_zscores.xlsx")
+
+save_path <- file.path("results", "brain_spine_correlation")
+
+if (!dir.exists(save_path)) {
+  dir.create(save_path, recursive = TRUE)
+}
+
+# ===================== Read data =====================
+
+brain <- read.xlsx(brain_file)
+spine <- read.xlsx(spine_file)
+
+df <- merge(
+  brain,
+  spine,
+  by = c("Freesufer_Path1", "Freesufer_Path2", "Freesufer_Path3"),
+  all.x = TRUE,
+  all.y = FALSE
+)
+
+# ===================== Helper functions =====================
+
+pick_col <- function(df, base_name) {
+  
+  cand <- c(base_name, paste0(base_name, ".x"), paste0(base_name, ".y"))
+  hit  <- cand[cand %in% colnames(df)]
+  
+  if (length(hit) == 0) {
+    stop(paste0("Column not found: ", base_name))
+  }
+  
+  hit[1]
+}
+
+exclude_icv_related <- function(x) {
+  
+  x[
+    !grepl(
+      "eTIV|ICV|TIV|intracranial|EstimatedTotalIntraCranialVol",
+      x,
+      ignore.case = TRUE
+    )
+  ]
+}
+
+find_all_cols <- function(cols, patterns) {
+  
+  hits <- unlist(
+    lapply(
+      patterns,
+      function(p) grep(p, cols, ignore.case = TRUE, value = TRUE)
+    )
+  )
+  
+  unique(hits)
+}
+
+safe_residuals <- function(y, dat) {
+  
+  covars <- character(0)
+  
+  if ("Age" %in% colnames(dat) &&
+      length(unique(stats::na.omit(dat$Age))) > 1) {
+    covars <- c(covars, "Age")
+  }
+  
+  if ("Sex" %in% colnames(dat) &&
+      length(unique(stats::na.omit(dat$Sex))) > 1) {
+    covars <- c(covars, "Sex")
+  }
+  
+  if (length(covars) == 0) {
+    return(y)
+  }
+  
+  fit_dat <- data.frame(
+    y = y,
+    dat,
+    check.names = FALSE
+  )
+  
+  fm <- stats::reformulate(covars, response = "y")
+  
+  stats::residuals(stats::lm(fm, data = fit_dat))
+}
+
+# ===================== Required columns =====================
+
+age_col  <- pick_col(df, "Age")
+sex_col  <- pick_col(df, "Sex")
+diag_col <- pick_col(df, "Diagnosis")
+
+df$Age_use <- as.numeric(df[[age_col]])
+
+df$Sex_use <- factor(
+  trimws(as.character(df[[sex_col]])),
+  levels = c("Female", "Male")
+)
+
+df$Diagnosis_use <- trimws(as.character(df[[diag_col]]))
+
+# ===================== Spinal cord measure =====================
+
+spine_z <- "MUCCA_Zscore"
+
+if (!spine_z %in% colnames(df)) {
+  stop("Required column not found: MUCCA_Zscore")
+}
+
+df[[spine_z]] <- as.numeric(df[[spine_z]])
+
+# ===================== Candidate brain columns =====================
+
+brain_z <- grep("_Zscore$", colnames(brain), value = TRUE)
+brain_z <- exclude_icv_related(brain_z)
+
+if (length(brain_z) == 0) {
+  stop("No eligible Z-score columns found in the brain table.")
+}
+
+# ===================== 1) Brainstem =====================
+
+bs_cand <- find_all_cols(
+  brain_z,
+  c(
+    "^Brain.*Stem.*_Zscore$",
+    "brain.*stem.*_Zscore$"
+  )
+)
+
+if (length(bs_cand) == 0) {
+  stop("Brainstem column not found.")
+}
+
+df$Brain_stem_volume_Zscore <- as.numeric(df[[bs_cand[1]]])
+brainstem_col <- bs_cand[1]
+
+# ===================== 2) Thalamus =====================
+
+thal_direct <- find_all_cols(
+  brain_z,
+  c(
+    "^Thalamus.*_Zscore$",
+    "thalamus.*proper.*_Zscore$",
+    "thalamusproper.*_Zscore$"
+  )
+)
+
+if (length(thal_direct) >= 1) {
+  
+  df$Thalamus_volume_Zscore <- as.numeric(df[[thal_direct[1]]])
+  thalamus_source <- thal_direct[1]
+  
+} else {
+  
+  lt <- find_all_cols(
+    brain_z,
+    c(
+      "left.*thalamus.*proper.*_Zscore$",
+      "left.*thalamus.*_Zscore$"
+    )
+  )
+  
+  rt <- find_all_cols(
+    brain_z,
+    c(
+      "right.*thalamus.*proper.*_Zscore$",
+      "right.*thalamus.*_Zscore$"
+    )
+  )
+  
+  if (length(lt) == 0 || length(rt) == 0) {
+    stop("Thalamus column not found.")
+  }
+  
+  tmp_thal <- df[, c(lt[1], rt[1]), drop = FALSE]
+  tmp_thal[] <- lapply(tmp_thal, as.numeric)
+  
+  df$Thalamus_volume_Zscore <- rowMeans(
+    tmp_thal,
+    na.rm = FALSE
+  )
+  
+  thalamus_source <- paste(lt[1], rt[1], sep = " + ")
+}
+
+# ===================== 3-4) Postcentral / Precentral =====================
+
+for (col_name in c(
+  "postcentral_volume_Zscore",
+  "precentral_volume_Zscore"
+)) {
+  if (!col_name %in% colnames(df)) {
+    stop(paste0("Column not found: ", col_name))
+  }
+}
+
+df$Postcentral_volume_Zscore <- as.numeric(df[["postcentral_volume_Zscore"]])
+df$Precentral_volume_Zscore  <- as.numeric(df[["precentral_volume_Zscore"]])
+
+# ===================== Harmonize diagnosis labels =====================
+
+df$Disease_group <- dplyr::case_when(
+  df$Diagnosis_use == "HC"                            ~ "HC",
+  df$Diagnosis_use == "MCI"                           ~ "MCI",
+  df$Diagnosis_use == "AD"                            ~ "AD",
+  df$Diagnosis_use == "PD"                            ~ "PD",
+  df$Diagnosis_use %in% c("SVD", "CSVD")              ~ "CSVD",
+  df$Diagnosis_use == "MS"                            ~ "MS",
+  df$Diagnosis_use %in% c("AQP4Pos_NMOSD", "NMOSD")   ~ "NMOSD",
+  df$Diagnosis_use == "MOGAD"                         ~ "MOGAD",
+  TRUE                                                ~ NA_character_
+)
+
+disease_order <- c(
+  "HC", "MCI", "AD", "PD",
+  "CSVD", "MS", "NMOSD", "MOGAD"
+)
+
+# Cingulate and DLPFC are excluded
+brain_order <- c(
+  "Brainstem",
+  "Thalamus",
+  "Postcentral",
+  "Precentral"
+)
+
+brain_var_map <- c(
+  "Brainstem"   = "Brain_stem_volume_Zscore",
+  "Thalamus"    = "Thalamus_volume_Zscore",
+  "Postcentral" = "Postcentral_volume_Zscore",
+  "Precentral"  = "Precentral_volume_Zscore"
+)
+
+# ===================== Partial correlation function =====================
+
+analyze_one <- function(dat, disease, brain_var, brain_label, spine_var) {
+  
+  sub <- dat[
+    dat$Disease_group == disease,
+    c(spine_var, brain_var, "Age_use", "Sex_use"),
+    drop = FALSE
+  ]
+  
+  colnames(sub) <- c("Spine", "Brain", "Age", "Sex")
+  
+  sub$Spine <- as.numeric(sub$Spine)
+  sub$Brain <- as.numeric(sub$Brain)
+  sub$Age   <- as.numeric(sub$Age)
+  sub$Sex   <- factor(sub$Sex)
+  
+  sub <- sub[stats::complete.cases(sub), , drop = FALSE]
+  
+  empty <- data.frame(
+    Disease = disease,
+    Brain_Label = brain_label,
+    N = nrow(sub),
+    Partial_r = NA_real_,
+    P_value = NA_real_,
+    stringsAsFactors = FALSE
+  )
+  
+  if (nrow(sub) < 10) {
+    return(empty)
+  }
+  
+  sub$Spine_resid <- safe_residuals(
+    sub$Spine,
+    sub[, c("Age", "Sex"), drop = FALSE]
+  )
+  
+  sub$Brain_resid <- safe_residuals(
+    sub$Brain,
+    sub[, c("Age", "Sex"), drop = FALSE]
+  )
+  
+  if (
+    sd(sub$Spine_resid, na.rm = TRUE) == 0 ||
+    sd(sub$Brain_resid, na.rm = TRUE) == 0
+  ) {
+    return(empty)
+  }
+  
+  ct <- stats::cor.test(
+    sub$Spine_resid,
+    sub$Brain_resid,
+    method = "pearson"
+  )
+  
+  data.frame(
+    Disease = disease,
+    Brain_Label = brain_label,
+    N = nrow(sub),
+    Partial_r = unname(ct$estimate),
+    P_value = ct$p.value,
+    stringsAsFactors = FALSE
+  )
+}
+
+# ===================== Run analyses =====================
+
+res_list <- vector(
+  "list",
+  length(disease_order) * length(brain_order)
+)
+
+idx <- 1
+
+for (dz in disease_order) {
+  for (bl in brain_order) {
+    
+    res_list[[idx]] <- analyze_one(
+      dat = df,
+      disease = dz,
+      brain_var = brain_var_map[[bl]],
+      brain_label = bl,
+      spine_var = spine_z
+    )
+    
+    idx <- idx + 1
+  }
+}
+
+results <- do.call(rbind, res_list)
+
+# ===================== FDR correction =====================
+
+results$FDR_q <- p.adjust(
+  results$P_value,
+  method = "fdr"
+)
+
+results$Sig_label <- ""
+
+results$Sig_label[
+  !is.na(results$FDR_q) &
+    results$FDR_q < 0.05
+] <- "*"
+
+results$Sig_label[
+  !is.na(results$FDR_q) &
+    results$FDR_q < 0.01
+] <- "**"
+
+results$Sig_label[
+  !is.na(results$FDR_q) &
+    results$FDR_q < 0.001
+] <- "***"
+
+results$Sig_group <- ifelse(
+  !is.na(results$FDR_q) & results$FDR_q < 0.05,
+  "pFDR < 0.05",
+  "pFDR >= 0.05"
+)
+
+results$Disease <- factor(
+  results$Disease,
+  levels = disease_order
+)
+
+results$Brain_Label <- factor(
+  results$Brain_Label,
+  levels = brain_order
+)
+
+# ===================== Export results =====================
+
+write.xlsx(
+  results[order(results$Disease, results$Brain_Label), ],
+  file = file.path(
+    save_path,
+    "MUCCA_brain_volume_partial_correlation_FDR_without_DLPFC_Cingulate.xlsx"
+  ),
+  rowNames = FALSE
+)
+
+# ===================== Complete plotting grid =====================
+
+template <- expand.grid(
+  Disease = disease_order,
+  Brain_Label = brain_order,
+  stringsAsFactors = FALSE
+)
+
+plot_df <- merge(
+  template,
+  results,
+  by = c("Disease", "Brain_Label"),
+  all.x = TRUE,
+  sort = FALSE
+)
+
+plot_df$Disease <- factor(
+  plot_df$Disease,
+  levels = disease_order
+)
+
+plot_df$Brain_Label <- factor(
+  plot_df$Brain_Label,
+  levels = brain_order
+)
+
+plot_df$Sig_label[is.na(plot_df$Sig_label)] <- ""
+
+plot_df$Sig_group <- ifelse(
+  !is.na(plot_df$FDR_q) & plot_df$FDR_q < 0.05,
+  "pFDR < 0.05",
+  "pFDR >= 0.05"
+)
+
+plot_df$Sig_group <- factor(
+  plot_df$Sig_group,
+  levels = c("pFDR < 0.05", "pFDR >= 0.05")
+)
+
+max_abs_r <- max(abs(plot_df$Partial_r), na.rm = TRUE)
+
+if (!is.finite(max_abs_r) || max_abs_r == 0) {
+  max_abs_r <- 0.30
+}
+
+max_abs_r <- max(max_abs_r, 0.30)
+max_abs_r <- ceiling(max_abs_r * 10) / 10
+
+# Place significance stars on the left to avoid overlap with points
+plot_df$Label_x <- -0.3
+plot_df$Label_hjust <- 1
+
+sig_df <- subset(
+  plot_df,
+  !is.na(FDR_q) & FDR_q < 0.05
+)
+
+strip_labels <- setNames(
+  disease_order,
+  disease_order
+)
+
+# ===================== Nature-style 2x4 Plot =====================
+
+p_dot <- ggplot(
+  plot_df,
+  aes(
+    x = Partial_r,
+    y = Brain_Label
+  )
+) +
+  
+  geom_vline(
+    xintercept = 0,
+    linewidth = 0.28,
+    linetype = "dashed",
+    colour = "grey50"
+  ) +
+  
+  geom_segment(
+    aes(
+      x = 0,
+      xend = Partial_r,
+      y = Brain_Label,
+      yend = Brain_Label
+    ),
+    linewidth = 0.35,
+    colour = "grey65",
+    lineend = "round",
+    na.rm = TRUE
+  ) +
+  
+  geom_point(
+    aes(
+      fill = Partial_r,
+      alpha = Sig_group
+    ),
+    size = 2.5,
+    shape = 21,
+    stroke = 0.25,
+    colour = "black",
+    na.rm = TRUE
+  ) +
+  
+  geom_text(
+    data = sig_df,
+    aes(
+      x = Label_x,
+      y = Brain_Label,
+      label = Sig_label,
+      hjust = Label_hjust
+    ),
+    size = 2.2,
+    fontface = "bold",
+    colour = "black",
+    family = "sans",
+    na.rm = TRUE,
+    position = position_nudge(y = 0)
+  ) +
+  
+  facet_wrap(
+    ~ Disease,
+    nrow = 2,
+    ncol = 4,
+    labeller = as_labeller(strip_labels)
+  ) +
+  
+  scale_fill_gradient2(
+    low = "#3A548D",
+    mid = "white",
+    high = "#E64B35",
+    midpoint = 0,
+    limits = c(-max_abs_r, max_abs_r),
+    oob = squish,
+    na.value = "#D8D8D8",
+    name = "Partial r",
+    breaks = round(seq(-max_abs_r, max_abs_r, length.out = 3), 2),
+    labels = function(x) sprintf("%.1f", x)
+  ) +
+  
+  scale_alpha_manual(
+    values = c(
+      "pFDR < 0.05" = 1.0,
+      "pFDR >= 0.05" = 0.20
+    ),
+    breaks = c("pFDR < 0.05", "pFDR >= 0.05"),
+    labels = c("pFDR < 0.05", "pFDR >= 0.05"),
+    name = "pFDR",
+    drop = FALSE
+  ) +
+  
+  scale_x_continuous(
+    limits = c(-0.85, 0.85),
+    breaks = c(-0.7, 0, 0.7),
+    labels = function(x) sprintf("%.1f", x),
+    expand = expansion(mult = c(0.02, 0.02))
+  ) +
+  
+  scale_y_discrete(
+    limits = rev(brain_order)
+  ) +
+  
+  labs(
+    x = NULL,
+    y = NULL
+  ) +
+  
+  theme_minimal(
+    base_size = 6.5,
+    base_family = "sans"
+  ) +
+  
+  theme(
+    # ============================================================
+    # Disease label styling
+    # ============================================================
+    strip.background = element_rect(
+      fill = "#EBEBEB",      ## Light gray background
+      colour = "grey40",     ## Dark gray label border
+      linewidth = 0.30
+    ),
+    
+    strip.text = element_text(
+      size = 6,              ## Label font size
+      face = "bold",         ## Bold labels
+      colour = "black",
+      lineheight = 1.0,
+      margin = margin(t = 2, b = 2) ## Add 1 pt above and below
+    ),
+    # ============================================================
+    # End of disease label styling
+    # ============================================================
+    
+    panel.spacing.x = unit(0.25, "lines"),
+    panel.spacing.y = unit(0.35, "lines"),
+    
+    panel.border = element_rect(
+      colour = "grey40",     ## Dark gray panel border
+      fill = NA,
+      linewidth = 0.30
+    ),
+    
+    panel.grid.major.y = element_line(
+      linewidth = 0.15,
+      colour = "grey90"
+    ),
+    
+    panel.grid.major.x = element_line(
+      linewidth = 0.18,
+      colour = "grey85",
+      linetype = "dotted"
+    ),
+    
+    panel.grid.minor = element_blank(),
+    
+    axis.line = element_blank(),
+    
+    axis.ticks.x = element_line(
+      linewidth = 0.25,
+      colour = "black"
+    ),
+    
+    axis.ticks.y = element_blank(),
+    axis.ticks.length = unit(0.8, "mm"),
+    
+    axis.text.x = element_text(
+      size = 6,
+      colour = "black",
+      margin = margin(t = 1)
+    ),
+    
+    axis.text.y = element_text(
+      size = 7,
+      colour = "black",
+      margin = margin(r = 1),
+      angle = 0
+    ),
+    
+    legend.position = "bottom",
+    legend.direction = "horizontal",
+    
+    legend.title = element_text(
+      size = 5.2,
+      face = "bold",
+      vjust = 0.8
+    ),
+    
+    legend.text = element_text(
+      size = 4.8,
+      colour = "black"
+    ),
+    
+    legend.margin = margin(t = 1, b = 0),
+    legend.box.margin = margin(t = 0, b = 0),
+    
+    plot.margin = margin(
+      t = 3,
+      r = 3,
+      b = 3,
+      l = 2,
+      unit = "pt"
+    )
+  ) +
+  
+  guides(
+    fill = guide_colorbar(
+      title.position = "top",
+      title.hjust = 0.5,
+      barwidth = unit(2.4, "cm"),
+      barheight = unit(0.22, "cm"),
+      frame.colour = "black",
+      ticks.colour = "black",
+      ticks.linewidth = 0.3,
+      order = 1
+    ),
+    
+    alpha = guide_legend(
+      title.position = "top",
+      title.hjust = 0.5,
+      ncol = 1,
+      byrow = TRUE,
+      keyheight = unit(0.25, "cm"),
+      keywidth  = unit(0.25, "cm"),
+      label.position = "right",
+      override.aes = list(
+        size = 2,
+        fill = "grey60",
+        colour = "black",
+        stroke = 0.3
+      ),
+      order = 2
+    )
+  )
+
+# ===================== Save outputs =====================
+
+ggsave(
+  filename = file.path(
+    save_path,
+    "MUCCA_brain_partial_corr_Nature_2row4col_without_DLPFC_Cingulate.png"
+  ),
+  plot = p_dot,
+  width = 6,     # Original plot width
+  height = 8,
+  units = "cm",
+  dpi = 600,
+  bg = "white"
+)
+
+ggsave(
+  filename = file.path(
+    save_path,
+    "MUCCA_brain_partial_corr_Nature_2row4col_without_DLPFC_Cingulate.pdf"
+  ),
+  plot = p_dot,
+  width = 6,
+  height = 8,
+  units = "cm",
+  device = cairo_pdf,
+  bg = "white"
+)
+
+message("2 x 4 plot saved to: ", save_path)
+message("PNG: MUCCA_brain_partial_corr_Nature_2row4col_without_DLPFC_Cingulate.png")
+message("PDF: MUCCA_brain_partial_corr_Nature_2row4col_without_DLPFC_Cingulate.pdf")
+message("Result table: MUCCA_brain_volume_partial_correlation_FDR_without_DLPFC_Cingulate.xlsx")
